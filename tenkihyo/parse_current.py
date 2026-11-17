@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+"""現行登記簿(全部事項証明書)の解析。表題部と甲区だけを転記表の行にする。"""
+import re
+from typing import List, Tuple
+
+from .model import Line, Page, Parcel, Row
+from .textutil import clean_name, find_parcels, norm_hyphen
+from .wareki import find_dates, norm
+
+SEP = "，"
+
+
+def _W(lines):
+    ymax = max([l.y1 for l in lines] or [1])
+    return max([l.x1 for l in lines if l.y0 < ymax * 0.9] or [1000])
+
+
+def _rows_by_y(lines: List[Line], tol=10):
+    return sorted(lines, key=lambda l: (l.y0, l.x0))
+
+
+def _section_marks(lines: List[Line]):
+    """[(y, 区分)]  表題部 / 甲区 / 乙区 / 共同担保目録 などの見出し位置。"""
+    marks = []
+    for l in lines:
+        t = norm(l.text)
+        if t.startswith("表題部"):
+            marks.append((l.y0, "表題部"))
+        elif "(甲区)" in t or ("所有権に関する事項" in t and t[:1] == "権") or t.startswith("権利部(甲"):
+            marks.append((l.y0, "甲区"))
+        elif "(乙区)" in t:
+            marks.append((l.y0, "乙区"))
+        elif t.startswith("共同担保目録") or t.startswith("所有権以外"):
+            marks.append((l.y0, "他"))
+    return sorted(marks)
+
+
+def _is_footer(l: Line) -> bool:
+    t = norm(l.text)
+    return t.startswith("*") or t.startswith("＊") or "整理番号" in t or "これは登記記録に記録されている" in t
+
+
+_HDR = re.compile(r"^(\d?地番|\d?地目|\d?地積m?2?|順位番号|登記の目的|受付年月日受付番号|受付年月日|権利者その他の事項|"
+                  r"原因及びその日付(\[登記の日付\]|〔登記の日付〕)?)$")
+
+
+def _is_header_row(t: str) -> bool:
+    t = t.replace("(", "(").replace("〔", "[").replace("〕", "]")
+    return bool(_HDR.match(t)) or t.endswith("全部事項証明書(土地)")
+
+
+def collect_text_lines(pages: List[Page]):
+    """ページ順に (page, line, section) を並べ、見出しで区分を切り替える。"""
+    state = ""
+    out = []
+    for pg in pages:
+        lines = [l for l in pg.lines if l.conf >= 0.3]
+        marks = _section_marks(lines)
+        for l in sorted(lines, key=lambda l: (l.y0, l.x0)):
+            for y, s in marks:
+                nt = norm(l.text)
+                if abs(l.y0 - y) < 6 and (nt.startswith("表題部") or "(甲区)" in nt or "(乙区)" in nt
+                                          or "所有権に関する事項" in nt or nt.startswith("共同担保")):
+                    state = s
+            if _is_footer(l):
+                continue
+            out.append((pg, l, state))
+    return out
+
+
+# ------------------------------------------------------------ 表題部
+_BRACKET = re.compile(r"[〔\[［(（]?(?:昭和|平成|令和|大正|明治)[^〕\]］)）]*[〕\]］)）]?")
+
+
+def parse_hyodai(items) -> Tuple[List[Row], List[str], str]:
+    """表題部の行。items: [(page, line)]。戻り値 (rows, skipped, 所在)"""
+    if not items:
+        return [], [], ""
+    lines = [l for _, l in items]
+    W = _W(lines)
+    xc = {"地番": 0.24 * W, "地目": 0.45 * W, "地積": 0.655 * W}
+    address = ""
+    for l in lines:
+        t = norm(l.text)
+        if t.startswith("所在"):
+            address = ""
+        if l.x0 < 0.24 * W and "所在" in t:
+            pass
+    for l in lines:
+        if l.x0 > 0.15 * W and l.x0 < 0.5 * W and ("市" in l.text or "郡" in l.text) and "全部事項" not in l.text \
+                and l.y0 < 400 and not address:
+            address = norm(l.text)
+    left = [l for l in lines if l.x0 < xc["地番"]]
+    mid = [l for l in lines if xc["地番"] <= l.x0 < xc["地積"]]
+    right = [l for l in lines if l.x0 >= xc["地積"]]
+    # 見出し行(原因及びその日付 等)を除いた原因欄
+    cause = [l for l in right if not _is_header_row(norm(l.text))]
+    cause.sort(key=lambda l: (l.y0, l.x0))
+    # 原因欄を「〔登記の日付〕」または「移記…平成X年」で区切って記載ごとにまとめる
+    entries, cur = [], []
+    for l in cause:
+        t = norm(l.text)
+        cur.append(l)
+        if re.match(r"^[〔\[［]", t) and re.search(r"[〕\]］]$", t):
+            entries.append(cur)
+            cur = []
+        elif re.match(r"^(昭和|平成|令和)\d+年\d+月\d+日$", t) and any("移記" in norm(c.text) for c in cur):
+            entries.append(cur)
+            cur = []
+    if cur:
+        entries.append(cur)
+    # 地目の欄は、記載ごとの先頭行付近(y)にある
+    chimoku_lines = [l for l in mid if re.search(r"[山田畑宅林原野池沼雑墓鉄井保境用堤塩牧水道溝]", norm(l.text))
+                     and "地積" not in l.text and "地目" not in l.text and "余白" not in l.text and len(norm(l.text)) <= 8]
+    rows, skipped = [], []
+    for ent in entries:
+        text = "".join(norm(l.text) for l in ent)
+        y_top = min(l.y0 for l in ent)
+        y_bot = max(l.y1 for l in ent)
+        pg = items[0][0]
+        for p, l in items:
+            if l is ent[0]:
+                pg = p
+        if "移記" in text or "法務省令" in text or "余白" in text and len(text) < 6:
+            skipped.append(text)
+            continue
+        dates = find_dates(text)
+        cause_date = dates[0][0] if dates else ""
+        reg_date = dates[-1][0] if len(dates) > 1 else ""
+        row = Row(source=f"現行 {pg.pid}", page=pg.pid, conf="高",
+                  box=(min(l.x0 for l in ent), y_top, max(l.x1 for l in ent), y_bot))
+        row.date = cause_date or reg_date
+        if not cause_date and reg_date:
+            row.note = "原因日なし。登記の日付を採用"
+        # 地目: この記載と同じ高さにある地目
+        near = [c for c in chimoku_lines if y_top - 12 <= c.y0 <= y_bot + 4]
+        # 先頭行に近いものを優先
+        if near:
+            near.sort(key=lambda c: abs(c.y0 - y_top))
+            row.chimoku = norm(near[0].text)
+        body = text
+        if "分筆" in body:
+            _fill_split(row, body)
+        elif "合筆" in body:
+            _fill_merge(row, body)
+        elif "換地" in body:
+            row.kanchi = _strip_dates(body)
+        elif "地目変更" in body or row.chimoku:
+            pass
+        elif "錯誤" in body:
+            row.note = "錯誤: " + body
+            row.flags.append("錯誤の記載。遡って訂正が必要か確認")
+        else:
+            row.note = (row.note + " " if row.note else "") + body
+        if not (row.chimoku or row.split or row.merge or row.kanchi):
+            row.flags.append("転記先の列を判断できない記載")
+            row.conf = "中"
+        rows.append(row)
+    return rows, skipped, address
+
+
+def _strip_dates(t: str) -> str:
+    return re.sub(r"(昭和|平成|令和|大正|明治)\d+年\d+月\d+日|[〔〕]", "", t)
+
+
+def _targets(body: str):
+    return [p for p, _ in find_parcels(body)]
+
+
+def _fill_split(row: Row, body: str):
+    row.meta["kind"] = "split"
+    if re.search(r"から分筆|より分筆|を分筆|分筆した|分筆により", body) and not re.search(r"に分筆", body):
+        # 「3868番2から分筆」=この地番は分かれてできた側
+        ps = _targets(body.split("分筆")[0])
+        row.meta["split_from"] = ps[0] if ps else ""
+        row.split = (ps[0] + "から") if ps else "から"
+        if not ps:
+            row.flags.append("分筆元の地番を読み取れない")
+    else:
+        ps = _targets(body.split("分筆")[0])
+        row.meta["split_targets"] = ps
+        row.split = SEP.join(ps) + "へ" if ps else "へ"
+        if not ps:
+            row.flags.append("分筆先の地番を読み取れない")
+
+
+def _fill_merge(row: Row, body: str):
+    row.meta["kind"] = "merge"
+    ps = _targets(body.split("合筆")[0])
+    row.meta["merge_in"] = ps
+    row.merge = SEP.join(ps) + ("を" if "を合筆" in body or "に合筆" not in body else "に") if ps else ""
+    if "に合筆" in body:
+        row.meta["merge_to"] = ps
+    if not ps:
+        row.flags.append("合筆の地番を読み取れない")
+
+
+# ------------------------------------------------------------ 甲区
+_NAME_SKIP = re.compile(r"^(原因|順位\d+番の登記を移記|余白|昭和|平成|令和|共有者|持分|所有者|会社法人等番号|法人番号|"
+                        r"商号法人識別事項|受付|第\d+号)")
+
+
+def parse_koku(items) -> Tuple[List[Row], List[str]]:
+    if not items:
+        return [], []
+    lines = [l for _, l in items]
+    W = _W(lines)
+    bx = (0.157 * W, 0.34 * W, 0.566 * W)    # 順位 | 目的 | 受付 | 権利者
+    body = [(p, l) for p, l in items if not _is_header_row(norm(l.text)) and "(甲区)" not in norm(l.text)]
+    # 順位番号の行 = 左端の「数字だけ」「付記N号」
+    starts = []
+    for p, l in body:
+        t = norm(l.text)
+        if l.x0 < bx[0] and (re.match(r"^\d{1,2}$", t) or re.match(r"^付記\d+号$", t)):
+            starts.append((p, l))
+    rows, skipped = [], []
+    for i, (p, s) in enumerate(starts):
+        y0 = s.y0 - 8
+        nxt = None
+        for p2, s2 in starts[i + 1:]:
+            if p2 is p:
+                nxt = s2.y0 - 8
+                break
+        y1 = nxt if nxt else 99999
+        blk = [l for p2, l in body if p2 is p and y0 <= l.y0 < y1 and l is not s]
+        purpose = "".join(norm(l.text) for l in sorted(blk, key=lambda l: l.y0) if bx[0] <= l.x0 < bx[1])
+        purpose = purpose.replace("余白", "")
+        uketsuke = [l for l in sorted(blk, key=lambda l: l.y0) if bx[1] <= l.x0 < bx[2]]
+        owner_col = sorted([l for l in blk if l.x0 >= bx[2]], key=lambda l: l.y0)
+        dates = find_dates("".join(norm(l.text) for l in uketsuke))
+        row = Row(source=f"現行 {p.pid}", page=p.pid, conf="高",
+                  box=(s.x0, s.y0, max(l.x1 for l in blk + [s]), max(l.y1 for l in blk + [s])))
+        row.date = dates[0][0] if dates else ""
+        if not row.date:     # 受付が「余白」の行は、権利者欄の「○年○月○日登記」を使う
+            for l in owner_col:
+                tt = norm(l.text)
+                if not tt.startswith("原因") and re.search(r"登記$", tt):
+                    dd = find_dates(tt)
+                    if dd:
+                        row.date = dd[0][0]
+                        break
+        if not row.date:
+            row.flags.append("受付年月日を読み取れない")
+            row.conf = "低"
+        row.meta["order"] = norm(s.text)
+        row.meta["purpose"] = purpose
+        otext = [norm(l.text) for l in owner_col]
+        cause = next((t for t in otext if t.startswith("原因")), "")
+        cd = find_dates(cause)
+        if cd:
+            row.meta["cause_date"] = cd[0][0]
+        _fill_koku(row, purpose, owner_col, otext)
+        rows.append(row)
+    return rows, skipped
+
+
+def _owner_name(owner_col: List[Line]) -> str:
+    """権利者欄から氏名を拾う。「所有者 住所」の次の字下げされた行が名前。"""
+    texts = [(l, norm(l.text)) for l in owner_col]
+    idx = next((i for i, (l, t) in enumerate(texts) if t.startswith("所有者") or t.startswith("権利者")
+                or t.startswith("共有者")), None)
+    if idx is None:
+        return ""
+    base = texts[idx][0].x0
+    names = []
+    for l, t in texts[idx + 1:]:
+        if re.match(r"^(原因|順位|会社法人|法人番号|商号|昭和|平成|令和|余白)", t):
+            if names:
+                break
+            continue
+        if "移記" in t or "規定" in t or re.match(r"^[0-9号]+$", t) or len(t) <= 1:
+            continue      # 住所の折り返し(「号」など)
+        if l.x0 >= base + 5 or not names:
+            if re.search(r"(会社|組合|銀行|公社|公団|協会|法人|市|県|府|省|庁|[一-龥]{2,})", t):
+                names.append(t)
+    return clean_name("".join(names[:2])) if names else ""
+
+
+def _fill_koku(row: Row, purpose: str, owner_col: List[Line], otext: List[str]):
+    p = purpose
+    if re.search(r"所有権(移転|保存)|所有権の登記|相続|売買|交換", p) and "抹消" not in p and "仮" not in p:
+        name = _owner_name(owner_col)
+        row.owner = name
+        if not name:
+            row.flags.append("所有者名を読み取れない")
+            row.conf = "低"
+        return
+    if re.search(r"名義人(表示|名称|住所|氏名)変更|表示変更|名称変更|住所変更", p):
+        tail = next((t for t in otext if t.startswith("商号法人識別事項") or t.startswith("名称") or t.startswith("氏名")), "")
+        name = re.sub(r"^(商号法人識別事項|名称|氏名)", "", tail)
+        row.hyoji = clean_name(name) or _owner_name(owner_col)
+        if not row.hyoji:
+            row.hyoji = p
+            row.flags.append("変更後の名称を読み取れない")
+            row.conf = "中"
+        return
+    # 工場財団・抹消・仮登記など転記表の列に入らない記載
+    row.meta["skip"] = True
+    row.note = p + (" / " + "".join(otext)[:60] if otext else "")
+
+
+def parse_certificate(pages: List[Page]) -> Parcel:
+    """同じ証明書(連続する現行登記簿ページ)を1地番として解析する。"""
+    pages = [p for p in pages if not p.excluded]
+    items = collect_text_lines(pages)
+    hy = [(p, l) for p, l, s in items if s == "表題部"]
+    kk = [(p, l) for p, l, s in items if s == "甲区"]
+    parcel = Parcel(number=pages[0].parcel if pages else "")
+    rows_h, skipped, address = parse_hyodai(hy)
+    rows_k, _ = parse_koku(kk)
+    parcel.address = address
+    parcel.skipped = skipped
+    parcel.pages = [p.pid for p in pages]
+    for r in rows_h + rows_k:
+        if r.meta.get("skip"):
+            parcel.skipped.append(f"{r.date} {r.note}")
+    parcel.rows = rows_h + rows_k
+    return parcel

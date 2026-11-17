@@ -1,0 +1,386 @@
+# -*- coding: utf-8 -*-
+"""作業の全体(取り込み→OCR→仕分け→解析→整合性→出力)と、作業状態の保存。"""
+import json
+import shutil
+from dataclasses import asdict
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+from . import aiset
+from .classify import assign_parcels, classify_page
+from .config import DATA_DIR, Settings, ensure_dirs
+from .consistency import finalize
+from .dictionary import Dictionary
+from .export_xlsx import export
+from .ingest import file_tag, ingest, rotate_page
+from .model import (DOC_DAICHO, DOC_GENBO, DOC_KYUU, DOC_OTHER, Line, Page, Parcel, Row)
+from .ocr import KOTEN, LITE, Engine, EngineMissing, detect_rotations
+from .parse_current import parse_certificate
+from .parse_old import doubt_spots, parse_old_pages
+from .textutil import find_parcels
+
+Progress = Callable[[str, int, int, str], None]      # (フェーズ, 現在, 全体, メッセージ)
+UNKNOWN = "(地番不明)"
+
+
+def _line(d):
+    return Line(**d)
+
+
+class Project:
+    def __init__(self, settings: Settings = None, work: Path = None):
+        ensure_dirs()
+        self.settings = settings or Settings.load()
+        self.work = Path(work) if work else DATA_DIR / "work"
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.pages: List[Page] = []
+        self.parcels: Dict[str, Parcel] = {}
+        self.spots: List[aiset.Spot] = []
+        self.notes: List[str] = []
+        self.deleted: List[dict] = []          # 削除した行 [{"parcel":, "row":Row}]
+        self.dic = Dictionary()
+
+    # ------------------------------------------------ 保存
+    def save(self):
+        d = {"pages": [asdict(p) for p in self.pages],
+             "parcels": {k: asdict(v) for k, v in self.parcels.items()},
+             "spots": [asdict(s) for s in self.spots], "notes": self.notes,
+             "deleted": [{"parcel": d["parcel"], "row": asdict(d["row"])} for d in self.deleted]}
+        (self.work / "project.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+
+    def load(self) -> bool:
+        p = self.work / "project.json"
+        if not p.exists():
+            return False
+        d = json.loads(p.read_text(encoding="utf-8"))
+        self.pages = []
+        for x in d["pages"]:
+            x["lines"] = [_line(l) for l in x["lines"]]
+            x["lines_koten"] = [_line(l) for l in x["lines_koten"]]
+            self.pages.append(Page(**x))
+        self.parcels = {}
+        for k, v in d["parcels"].items():
+            rows = []
+            for r in v["rows"]:
+                r["box"] = tuple(r["box"]) if r.get("box") else None
+                rows.append(Row(**r))
+            v["rows"] = rows
+            self.parcels[k] = Parcel(**v)
+        self.spots = [aiset.Spot(**s) for s in d["spots"]]
+        self.notes = d.get("notes", [])
+        n = 0
+        for pc in self.parcels.values():
+            for r in pc.rows:
+                n += 1
+                r.rid = n
+        self.deleted = []
+        for d in d.get("deleted", []):
+            r = d["row"]
+            r["box"] = tuple(r["box"]) if r.get("box") else None
+            self.deleted.append({"parcel": d["parcel"], "row": Row(**r)})
+        return True
+
+    # ------------------------------------------------ 実行
+    def clear(self):
+        """読み込み済みのデータをすべて消す(新規にやり直す)。"""
+        self.pages, self.parcels, self.spots, self.notes, self.deleted = [], {}, [], [], []
+        shutil.rmtree(self.work / "pages", ignore_errors=True)
+        shutil.rmtree(self.work / "cache", ignore_errors=True)
+        self.save()
+
+    def run(self, paths, progress: Optional[Progress] = None):
+        """新規に読み込む(既存のデータは消す)。"""
+        self.clear()
+        self.add_files(paths, progress)
+
+    def add_files(self, paths, progress: Optional[Progress] = None) -> int:
+        """資料を追加で読み込む。読み込み済みのファイルは飛ばし、既存の行・承認・手入力は残す。戻り値: 新しいページ数"""
+        pr = progress or (lambda *a: None)
+        s = self.settings
+        lite, koten = Engine(LITE, s), Engine(KOTEN, s)
+        if not lite.available():
+            raise EngineMissing("OCRエンジン(NDLOCR-Lite)が未導入です。setup_windows.bat を実行してください。")
+        pr("取り込み", 0, 1, "ファイルを読み込み中")
+        have = {Path(p.image).stem.split("_")[-1] for p in self.pages}
+        start = max([int(p.pid[1:]) for p in self.pages] + [0])
+        new = ingest(paths, self.work, s.page_dpi_max, lambda i, n, m: pr("取り込み", i, n, m),
+                     start=start, skip_tags=have)
+        if not new:
+            pr("取り込み", 1, 1, "新しいファイルはありません(読み込み済み)")
+            return 0
+        self.pages += new
+        pr("向きの判定", 0, 1, "ページの向きを判定中")
+        rots = detect_rotations(new, lite, koten if koten.available() else None, self.work,
+                                lambda m: pr("向きの判定", 0, 1, m))
+        for p in new:
+            if rots.get(p.pid):
+                rotate_page(p, rots[p.pid])
+        pr("文字の読み取り", 0, 1, "活字を読み取り中")
+        cache = self.work / "cache"
+        res = lite.run([Path(p.image) for p in new], cache / "lite", lambda m: pr("文字の読み取り", 0, 1, m))
+        for p in new:
+            p.lines = res.get(Path(p.image).stem, [])
+            classify_page(p)
+        if koten.available():
+            need = [Path(p.image) for p in new if p.doc_type != DOC_GENBO and not p.excluded]
+            if need:
+                pr("文字の読み取り", 0, 1, "旧登記簿・台帳を古典籍OCRで読み取り中")
+                r2 = koten.run(need, cache / "koten", lambda m: pr("文字の読み取り", 0, 1, m))
+                for p in new:
+                    p.lines_koten = r2.get(Path(p.image).stem, [])
+                    classify_page(p)
+        pr("仕分け", 0, 1, "資料の種類と地番を判定中")
+        assign_parcels(new)
+        self.analyze(pr)
+        return len(new)
+
+    # ------------------------------------------------ 出典
+    def src_of(self, r: Row) -> str:
+        """行の元ファイルと頁。例: 3859-7.pdf 3頁"""
+        for p in self.pages:
+            if p.pid == r.page:
+                return f"{Path(p.file).name} {p.index}頁"
+        return ""
+
+    @staticmethod
+    def _key(r: Row):
+        return (r.page, tuple(int(v) for v in r.box)) if r.page and r.box else None
+
+    def analyze(self, progress: Optional[Progress] = None):
+        pr = progress or (lambda *a: None)
+        keep = {num: [r for r in pc.rows if r.approved or r.meta.get("manual") or r.meta.get("keep")]
+                for num, pc in self.parcels.items()}
+        self.parcels = {}
+        groups: Dict[str, List[Page]] = {}
+        gen_groups: Dict[str, List[Page]] = {}
+        for p in self.pages:
+            if p.excluded:
+                continue
+            key = p.parcel or UNKNOWN
+            (gen_groups if p.doc_type == DOC_GENBO else groups).setdefault(key, []).append(p)
+        n = len(gen_groups) + len(groups)
+        i = 0
+        for key, pgs in gen_groups.items():
+            i += 1
+            pr("解析", i, n, f"現行登記簿 {key}")
+            pc = parse_certificate(pgs)
+            pc.number = key
+            self.parcels[key] = pc
+        for key, pgs in groups.items():
+            i += 1
+            pr("解析", i, n, f"旧登記簿・台帳 {key}")
+            pc = self.parcels.setdefault(key, Parcel(number=key))
+            pc.pages += [p.pid for p in pgs]
+            pc.rows += parse_old_pages(pgs, key)
+        for num, rows in keep.items():             # 人の確認・手入力・AI回答は作り直しで消さない
+            if not rows:
+                continue
+            pc = self.parcels.setdefault(num, Parcel(number=num))
+            keys = {self._key(r) for r in rows if self._key(r)}
+            pc.rows = [r for r in pc.rows if self._key(r) not in keys] + rows
+        pr("整合性", 0, 1, "整合性を確認中")
+        self.notes = self._finalize()
+        self.find_spots()
+        self.save()
+
+    def set_page(self, pid: str, parcel: str = None, doc_type: str = None, excluded: bool = None):
+        """人がページの地番・種類・除外を指定し、解析をやり直す(承認済みの行は維持しない点に注意)。"""
+        for p in self.pages:
+            if p.pid == pid:
+                if parcel is not None:
+                    p.parcel, p.parcel_guess = parcel.strip(), False
+                if doc_type:
+                    p.doc_type = doc_type
+                if excluded is not None:
+                    p.excluded = excluded
+                    p.exclude_reason = "" if not excluded else "利用者が除外"
+        self.analyze()
+
+    def find_spots(self):
+        """AI相談の候補: 確度「低」の行 + 機械で読めなかった領域。"""
+        pg = {p.pid: p for p in self.pages}
+        spots: List[aiset.Spot] = []
+        sid = 0
+        for num, pc in self.parcels.items():
+            for r in pc.rows:
+                if r.conf == "低" and not r.approved and r.page in pg and r.box:
+                    sid += 1
+                    spots.append(aiset.Spot(sid, r.page, list(r.box), num, r.rid, "確度が低い行",
+                                            f"OCRの読み: {r.date} {r.kind()} {r.split}{r.merge}{r.chimoku}{r.owner}{r.hyoji}"))
+        have = {(s.pid, tuple(s.box) if s.box else None) for s in spots}
+        for p, box, why in doubt_spots(self.pages):
+            if (p.pid, tuple(box) if box else None) in have:
+                continue
+            sid += 1
+            spots.append(aiset.Spot(sid, p.pid, list(box) if box else None, p.parcel or UNKNOWN, 0, why,
+                                    f"{p.doc_type} {p.section}".strip()))
+        self.spots = spots
+
+    # ------------------------------------------------ 削除
+    @staticmethod
+    def _overlap(a, b) -> float:
+        ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+        iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+        sa = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+        sb = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+        return ix * iy / min(sa, sb)
+
+    @staticmethod
+    def _sig(num: str, r: Row):
+        return (num, r.date, r.merge, r.split, r.chimoku, r.kanchi, r.owner, r.hyoji,
+                str(r.meta.get("split_from")), str(sorted(r.meta.get("split_targets") or [])))
+
+    def _is_deleted(self, num: str, r: Row) -> bool:
+        if r.meta.get("manual"):
+            return False
+        for d in self.deleted:
+            if d["parcel"] != num:
+                continue
+            t = d["row"]
+            if t.page and r.page == t.page and t.box and r.box and self._overlap(t.box, r.box) > 0.5:
+                return True
+            if self._sig(num, t) == self._sig(num, r):
+                return True
+        return False
+
+    def _finalize(self):
+        notes = finalize(self.parcels, self.dic)
+        for num, pc in self.parcels.items():       # 削除した行は、再解析・追加読込・補完でも復活させない
+            pc.rows = [r for r in pc.rows if not self._is_deleted(num, r)]
+        return notes
+
+    def delete_rows(self, parcel: str, rids) -> int:
+        pc = self.parcels[parcel]
+        rids = set(rids)
+        gone = [r for r in pc.rows if r.rid in rids]
+        for r in gone:
+            self.deleted.append({"parcel": parcel, "row": r})
+        pc.rows = [r for r in pc.rows if r.rid not in rids]
+        self.save()
+        return len(gone)
+
+    def restore_row(self, index: int):
+        d = self.deleted.pop(index)
+        pc = self.parcels.setdefault(d["parcel"], Parcel(number=d["parcel"]))
+        r = d["row"]
+        r.rid = 0
+        r.meta["manual_restored"] = True
+        pc.rows.append(r)
+        # 同じ内容の削除記録が他にあれば外す(復活させた行を再び消さないため)
+        self.deleted = [x for x in self.deleted if not (x["parcel"] == d["parcel"] and
+                        self._sig(x["parcel"], x["row"]) == self._sig(d["parcel"], r))]
+        r.meta["keep"] = True
+        self.notes = finalize(self.parcels, self.dic)
+        self.save()
+
+    def resolve_spot(self, pid: str, box):
+        key = tuple(int(v) for v in box) if box else None
+        self.spots = [sp for sp in self.spots
+                      if not (sp.pid == pid and (tuple(int(v) for v in sp.box) if sp.box else None) == key)]
+
+    # ------------------------------------------------ AI相談セット
+    def make_ai_sets(self, out_root: Path = None) -> List[dict]:
+        """箇所を、1セット=画像1枚(高さの上限あり)と件数の上限に収まるように分けて書き出す。"""
+        out_root = Path(out_root) if out_root else DATA_DIR / "aiset"
+        pg = {p.pid: p for p in self.pages}
+        groups: List[List[aiset.Spot]] = []
+        cur, h = [], 0
+        for sp in self.spots:
+            th = aiset.tile_height(pg[sp.pid], sp.box)
+            if cur and (len(cur) >= max(1, self.settings.batch_size) or h + th > aiset.SHEET_MAX_H):
+                groups.append(cur)
+                cur, h = [], 0
+            cur.append(sp)
+            h += th
+        if cur:
+            groups.append(cur)
+        sets = []
+        for gi, batch in enumerate(groups, 1):
+            for j, sp in enumerate(batch, 1):      # 画像の番号は、セットごとに 1 から振る
+                sp.sid = j
+            d = out_root / f"セット{gi:02d}"
+            if d.exists():
+                shutil.rmtree(d)
+            sets.append(aiset.make_set(batch, pg, d, self.settings.prompt_name))
+        return sets
+
+    def import_answer(self, set_dir: Path, answer_text: str) -> List[str]:
+        meta = json.loads((Path(set_dir) / "set.json").read_text(encoding="utf-8"))
+        spots = [aiset.Spot(**s) for s in meta["spots"]]
+        log = aiset.apply_answers(self.parcels, spots, aiset.parse_answer(answer_text))
+        self.notes = self._finalize()
+        self.save()
+        return log
+
+    # ------------------------------------------------ 人による確認
+    def approve(self, parcel: str, rid: int):
+        for r in self.parcels[parcel].rows:
+            if r.rid == rid:
+                r.approved = True
+                r.conf = "高"
+        self.save()
+
+    @staticmethod
+    def _split_meta(r: Row, text: str, parcel: str):
+        text = (text or "").strip()
+        ps = [p for p, _ in find_parcels(text)]
+        r.meta.pop("split_targets", None)
+        r.meta.pop("split_from", None)
+        if text.endswith("から") and ps:
+            r.meta["split_from"] = ps[0]
+        elif ps:
+            r.meta["split_targets"] = [p for p in ps if p != parcel]
+
+    def edit(self, parcel: str, rid: int, **vals):
+        """人が値を直した。直した内容は辞書に覚えさせ(元ファイル・頁も記録)、確度は「高」(承認)になる。"""
+        for r in self.parcels[parcel].rows:
+            if r.rid != rid:
+                continue
+            src = self.src_of(r)
+            for k, v in vals.items():
+                old = getattr(r, k)
+                if old != v:
+                    kind = {"owner": "name", "hyoji": "name", "chimoku": "chimoku"}.get(k)
+                    if kind:
+                        self.dic.learn(kind, old, v, src)
+                    setattr(r, k, v)
+            r.approved, r.conf = True, "高"
+            r.meta["keep"] = True
+            if "split" in vals:
+                self._split_meta(r, vals["split"], parcel)
+        self.notes = self._finalize()
+        self.dic.save()
+        self.save()
+
+    def add_row(self, parcel: str, vals: dict, pid: str = "", box=None) -> Row:
+        """手で行を追加する。確度は「高」(人が入れたもの)、辞書にも覚える。"""
+        parcel = parcel.strip() or UNKNOWN
+        pc = self.parcels.setdefault(parcel, Parcel(number=parcel))
+        r = Row(page=pid, box=tuple(box) if box else None, conf="高", approved=True, source="手入力",
+                meta={"manual": True, "keep": True})
+        for k, v in vals.items():
+            v = (v or "").strip()
+            if v:
+                setattr(r, k, v)
+        if r.split:
+            self._split_meta(r, r.split, parcel)
+        src = self.src_of(r)
+        for k, kind in (("owner", "name"), ("hyoji", "name"), ("chimoku", "chimoku")):
+            if getattr(r, k):
+                self.dic.learn(kind, "", getattr(r, k), src)
+        self.deleted = [x for x in self.deleted if not (x["parcel"] == parcel and
+                        self._sig(parcel, x["row"]) == self._sig(parcel, r))]
+        pc.rows.append(r)
+        if pid and pid not in pc.pages:
+            pc.pages.append(pid)
+        self.resolve_spot(pid, box)
+        self.notes = self._finalize()
+        self.dic.save()
+        self.save()
+        return r
+
+    def export(self, out_path: str, base_xlsx: str = None) -> str:
+        for pc in self.parcels.values():
+            for r in pc.rows:
+                r.meta["srcfile"] = self.src_of(r)
+        return export(self.parcels, out_path, self.settings, base_xlsx, self.notes)

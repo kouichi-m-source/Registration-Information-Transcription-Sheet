@@ -1,0 +1,684 @@
+# -*- coding: utf-8 -*-
+"""転記表作成アプリ(GUI)。資料を追加 → 読み取り → 確認 → AI相談セット → 転記表Excel。"""
+import os
+import subprocess
+import sys
+import threading
+import traceback
+from pathlib import Path
+
+APP = Path(__file__).resolve().parent
+sys.path.insert(0, str(APP))
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+from PIL import Image, ImageDraw, ImageTk
+
+from tenkihyo.config import DATA_DIR, Settings, ensure_dirs
+from tenkihyo.model import COLS, COL_KEYS, DOC_TYPES
+from tenkihyo.project import Project
+
+ensure_dirs()
+LOG = DATA_DIR / "logs" / "error.log"
+CONF_BG = {"高": "#E2F0D9", "中": "#FFF2CC", "低": "#F8CBAD"}
+
+
+def log_exc():
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(traceback.format_exc() + "\n")
+
+
+def open_folder(path):
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(path))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception:
+        pass
+
+
+# ====================================================================== 拡大ビューア
+class Viewer(tk.Toplevel):
+    """用紙全体を拡大・縮小・ドラッグ移動して見る。赤枠=該当箇所。"""
+
+    def __init__(self, master, image_path, box=None, title="用紙全体"):
+        super().__init__(master)
+        self.title(title)
+        self.geometry("1100x800")
+        self.im = Image.open(image_path).convert("RGB")
+        self.box = box
+        bar = ttk.Frame(self)
+        bar.pack(fill="x")
+        for t, f in (("拡大 ＋", lambda: self.zoom(1.25)), ("縮小 －", lambda: self.zoom(0.8)),
+                     ("全体を表示", self.fit), ("等倍(100%)", lambda: self.set_scale(1.0)),
+                     ("該当箇所へ", self.goto_box)):
+            ttk.Button(bar, text=t, command=f).pack(side="left", padx=2, pady=3)
+        self.lab = ttk.Label(bar, text="")
+        self.lab.pack(side="left", padx=10)
+        fr = ttk.Frame(self)
+        fr.pack(fill="both", expand=True)
+        self.cv = tk.Canvas(fr, bg="#444", highlightthickness=0)
+        sx = ttk.Scrollbar(fr, orient="horizontal", command=self.cv.xview)
+        sy = ttk.Scrollbar(fr, orient="vertical", command=self.cv.yview)
+        self.cv.configure(xscrollcommand=sx.set, yscrollcommand=sy.set)
+        sy.pack(side="right", fill="y")
+        sx.pack(side="bottom", fill="x")
+        self.cv.pack(fill="both", expand=True)
+        self.cv.bind("<ButtonPress-1>", lambda e: self.cv.scan_mark(e.x, e.y))
+        self.cv.bind("<B1-Motion>", lambda e: self.cv.scan_dragto(e.x, e.y, gain=1))
+        self.cv.bind("<MouseWheel>", lambda e: self.zoom(1.15 if e.delta > 0 else 1 / 1.15))
+        self.cv.bind("<Button-4>", lambda e: self.zoom(1.15))
+        self.cv.bind("<Button-5>", lambda e: self.zoom(1 / 1.15))
+        self.scale = 1.0
+        self.after(100, self.fit)
+
+    def set_scale(self, s):
+        self.scale = max(0.05, min(s, 6.0))
+        w, h = int(self.im.size[0] * self.scale), int(self.im.size[1] * self.scale)
+        im = self.im.resize((max(1, w), max(1, h)), Image.LANCZOS if self.scale < 1 else Image.BICUBIC)
+        if self.box:
+            d = ImageDraw.Draw(im)
+            x0, y0, x1, y1 = [v * self.scale for v in self.box]
+            d.rectangle((x0, y0, x1, y1), outline=(220, 30, 30), width=max(2, int(3 * min(self.scale, 2))))
+        self.tk_im = ImageTk.PhotoImage(im)
+        self.cv.delete("all")
+        self.cv.create_image(0, 0, anchor="nw", image=self.tk_im)
+        self.cv.configure(scrollregion=(0, 0, w, h))
+        self.lab.configure(text=f"{int(self.scale * 100)}%  (ドラッグで移動 / ホイールで拡大縮小)")
+
+    def zoom(self, k):
+        self.set_scale(self.scale * k)
+
+    def fit(self):
+        W, H = max(1, self.cv.winfo_width()), max(1, self.cv.winfo_height())
+        self.set_scale(min(W / self.im.size[0], H / self.im.size[1]))
+
+    def goto_box(self):
+        if not self.box:
+            return
+        x0, y0, x1, y1 = self.box
+        s = min(1.5, max(0.3, (self.cv.winfo_width() * 0.8) / max(1, x1 - x0)))
+        self.set_scale(s)
+        W, H = self.im.size[0] * self.scale, self.im.size[1] * self.scale
+        self.cv.xview_moveto(max(0, (x0 * self.scale - 80) / W))
+        self.cv.yview_moveto(max(0, (y0 * self.scale - 80) / H))
+
+
+# ====================================================================== 本体
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("転記表作成アプリ")
+        self.geometry("1360x860")
+        self.settings = Settings.load()
+        self.pj = Project(self.settings)
+        self.pj.load()
+        self.cur_parcel = None
+        self._imgs = [None, None]
+        self._cur = None             # (image_path, box)
+        self.report_callback_exception = self._cb_exc
+        self._ui()
+        self._fill_parcels()
+        self._fill_spots()
+
+    def _cb_exc(self, et, ev, tb):                  # after()内の例外も記録する
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write("".join(traceback.format_exception(et, ev, tb)) + "\n")
+        messagebox.showerror("エラー", f"{ev}\n\n詳細: {LOG}")
+
+    # ---------------------------------------------------------------- UI
+    def _ui(self):
+        top = ttk.Frame(self, padding=6)
+        top.pack(fill="x")
+        ttk.Button(top, text="① 資料を追加して読み取る", command=self.pick_files).pack(side="left")
+        ttk.Button(top, text="フォルダから追加", command=self.pick_dir).pack(side="left", padx=4)
+        ttk.Button(top, text="全部消して新規", command=self.reset).pack(side="left", padx=4)
+        ttk.Button(top, text="② AI相談セットを作る", command=self.make_sets).pack(side="left", padx=12)
+        ttk.Button(top, text="AIの回答を取り込む", command=self.import_answer).pack(side="left")
+        ttk.Button(top, text="③ 転記表Excelを出力", command=self.export).pack(side="left", padx=12)
+        ttk.Button(top, text="設定", command=self.settings_dialog).pack(side="right")
+        ttk.Button(top, text="辞書に既存の転記表を取り込む", command=self.learn_xlsx).pack(side="right", padx=4)
+        ttk.Button(top, text="ページ一覧(地番・種類の修正)", command=self.pages_dialog).pack(side="right", padx=4)
+        self.prog = ttk.Progressbar(self, mode="determinate")
+        self.prog.pack(fill="x", padx=6)
+        self.status = tk.StringVar(value="資料(PDF・JPEG等)を選んでください。読み込むたびに追加されます。")
+        ttk.Label(self, textvariable=self.status).pack(fill="x", padx=8)
+
+        pw = ttk.PanedWindow(self, orient="horizontal")
+        pw.pack(fill="both", expand=True, padx=6, pady=6)
+        left = ttk.Frame(pw)
+        pw.add(left, weight=1)
+        ttk.Label(left, text="地番").pack(anchor="w")
+        self.plist = tk.Listbox(left, exportselection=False, width=22)
+        self.plist.pack(fill="both", expand=True)
+        self.plist.bind("<<ListboxSelect>>", lambda e: self._select_parcel())
+
+        mid = ttk.Frame(pw)
+        pw.add(mid, weight=5)
+        nb = ttk.Notebook(mid)
+        nb.pack(fill="both", expand=True)
+        # --- 転記表の行
+        t1 = ttk.Frame(nb)
+        nb.add(t1, text="転記表の行")
+        cols = ["確度"] + COLS + ["元ファイル(頁)", "要確認の理由"]
+        self.tree = ttk.Treeview(t1, columns=cols, show="headings", height=11)
+        for c, w in zip(cols, (44, 80, 100, 120, 70, 70, 130, 100, 170, 360)):
+            self.tree.heading(c, text=c)
+            self.tree.column(c, width=w, anchor="w")
+        for k, bg in CONF_BG.items():
+            self.tree.tag_configure(k, background=bg)
+        sy = ttk.Scrollbar(t1, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sy.set)
+        sy.pack(side="right", fill="y")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_source())
+        self.tree.bind("<Double-1>", lambda e: self.edit_row())
+        self.tree.bind("<Delete>", lambda e: self.delete_rows())
+        bt = ttk.Frame(t1)
+        bt.pack(fill="x", pady=3, before=self.tree)
+        ttk.Button(bt, text="修正して承認(ダブルクリック)", command=self.edit_row).pack(side="left")
+        ttk.Button(bt, text="そのまま承認(→高)", command=self.approve).pack(side="left", padx=6)
+        ttk.Button(bt, text="行を追加", command=lambda: self.add_row_dialog()).pack(side="left", padx=6)
+        ttk.Button(bt, text="選んだ行を削除(Delete)", command=self.delete_rows).pack(side="left", padx=6)
+        ttk.Button(bt, text="削除した行を見る/戻す", command=self.deleted_dialog).pack(side="left", padx=6)
+        # --- 未読領域
+        t2 = ttk.Frame(nb)
+        nb.add(t2, text="未読領域(機械が読めなかった所)")
+        ttk.Label(t2, text="ここに出る範囲は転記表の行になっていません。画像を見て、行を追加してください。").pack(anchor="w")
+        bt2 = ttk.Frame(t2)
+        bt2.pack(fill="x", pady=3)
+        ttk.Button(bt2, text="ここから行を追加", command=self.add_from_spot).pack(side="left")
+        ttk.Button(bt2, text="この箇所は不要(一覧から外す)", command=self.drop_spot).pack(side="left", padx=6)
+        scols = ("ページ", "元ファイル(頁)", "地番", "理由")
+        self.stree = ttk.Treeview(t2, columns=scols, show="headings", height=11)
+        for c, w in zip(scols, (60, 260, 100, 380)):
+            self.stree.heading(c, text=c)
+            self.stree.column(c, width=w)
+        self.stree.pack(fill="both", expand=True)
+        self.stree.bind("<<TreeviewSelect>>", lambda e: self._show_spot())
+        self.stree.bind("<Double-1>", lambda e: self.add_from_spot())
+        # --- 画像(該当箇所のアップ + 用紙全体)
+        img = ttk.Frame(mid)
+        img.pack(fill="both", expand=True, pady=4)
+        l1 = ttk.LabelFrame(img, text="該当箇所(アップ) ※クリックで拡大")
+        l1.pack(side="left", fill="both", expand=True, padx=2)
+        l2 = ttk.LabelFrame(img, text="用紙全体(赤枠=該当箇所) ※クリックで拡大")
+        l2.pack(side="left", fill="both", expand=True, padx=2)
+        self.src1 = ttk.Label(l1, relief="sunken", anchor="center")
+        self.src1.pack(fill="both", expand=True)
+        self.src2 = ttk.Label(l2, relief="sunken", anchor="center")
+        self.src2.pack(fill="both", expand=True)
+        for w in (self.src1, self.src2):
+            w.bind("<Button-1>", lambda e: self.open_viewer())
+
+    # ---------------------------------------------------------------- 実行
+    def _progress(self, ph, i, n, msg):
+        def f():
+            self.prog.configure(maximum=max(1, n), value=i)
+            self.status.set(f"{ph}: {msg}")
+        self.after(0, f)
+
+    def _run_bg(self, fn, done):
+        def w():
+            try:
+                r = fn()
+                self.after(0, lambda r=r: done(r, None))
+            except Exception as e:
+                log_exc()
+                self.after(0, lambda err=e: done(None, err))
+        threading.Thread(target=w, daemon=True).start()
+
+    def pick_files(self):
+        fs = filedialog.askopenfilenames(initialdir=self.settings.last_input_dir or None,
+                                         filetypes=[("資料", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff"), ("すべて", "*.*")])
+        if fs:
+            self._start(list(fs))
+
+    def pick_dir(self):
+        d = filedialog.askdirectory(initialdir=self.settings.last_input_dir or None)
+        if d:
+            self._start([d])
+
+    def _start(self, paths):
+        self.settings.last_input_dir = str(Path(paths[0]).parent)
+        self.settings.save()
+        self.status.set("読み取りを開始します(数分かかります)")
+
+        def done(n, err):
+            self.prog.configure(value=0)
+            if err:
+                messagebox.showerror("読み取りに失敗しました", f"{err}\n\n詳細: {LOG}")
+                self.status.set("失敗")
+                return
+            self.status.set(f"完了: 新しく{n}ページ追加。全{len(self.pj.pages)}ページ、{len(self.pj.parcels)}地番、"
+                            f"未読領域 {sum(1 for s in self.pj.spots if not s.rid)}箇所")
+            self._fill_parcels()
+            self._fill_spots()
+        self._run_bg(lambda: self.pj.add_files(paths, self._progress), done)
+
+    def reset(self):
+        if messagebox.askyesno("全部消して新規", "読み込み済みのデータ・修正・手入力をすべて消します。よろしいですか?"):
+            self.pj.clear()
+            self.cur_parcel = None
+            self._fill_parcels()
+            self._fill_rows()
+            self._fill_spots()
+
+    # ---------------------------------------------------------------- 一覧
+    def _fill_parcels(self):
+        keep = self.cur_parcel
+        self.plist.delete(0, "end")
+        for k, pc in self.pj.parcels.items():
+            low = sum(1 for r in pc.rows if r.conf != "高" and not r.meta.get("skip"))
+            self.plist.insert("end", f"{k}" + (f"  ⚠{low}" if low else ""))
+        self._keys = list(self.pj.parcels)
+        if keep in self._keys:
+            self.plist.selection_set(self._keys.index(keep))
+            self._fill_rows()
+
+    def _select_parcel(self):
+        s = self.plist.curselection()
+        if s:
+            self.cur_parcel = self._keys[s[0]]
+            self._fill_rows()
+
+    def _fill_rows(self):
+        self.tree.delete(*self.tree.get_children())
+        if not self.cur_parcel or self.cur_parcel not in self.pj.parcels:
+            return
+        for r in self.pj.parcels[self.cur_parcel].rows:
+            if r.meta.get("skip"):
+                continue
+            vals = [r.conf, r.date] + [getattr(r, k) for k in COL_KEYS[1:]] + [self.pj.src_of(r), "；".join(r.flags)]
+            self.tree.insert("", "end", iid=str(r.rid), values=vals, tags=(r.conf,))
+
+    def _fill_spots(self):
+        self.stree.delete(*self.stree.get_children())
+        pg = {p.pid: p for p in self.pj.pages}
+        for i, sp in enumerate(self.pj.spots):
+            if sp.rid:            # 行になっているもの(確度が低い行)は左の表で確認する
+                continue
+            p = pg.get(sp.pid)
+            self.stree.insert("", "end", iid=str(i), values=(
+                sp.pid, f"{Path(p.file).name} {p.index}頁" if p else "", sp.parcel, sp.reason))
+
+    def _row(self):
+        s = self.tree.selection()
+        if not s or not self.cur_parcel:
+            return None
+        return next((r for r in self.pj.parcels[self.cur_parcel].rows if str(r.rid) == s[0]), None)
+
+    def _spot(self):
+        s = self.stree.selection()
+        return self.pj.spots[int(s[0])] if s else None
+
+    # ---------------------------------------------------------------- 画像
+    def _page(self, pid):
+        return next((p for p in self.pj.pages if p.pid == pid), None)
+
+    def _show(self, pid, box):
+        pg = self._page(pid)
+        if not pg:
+            return
+        self._cur = (pg.image, tuple(box) if box else None, f"{Path(pg.file).name} {pg.index}頁")
+        im = Image.open(pg.image).convert("RGB")
+        if box:
+            x0, y0, x1, y1 = box
+            c = im.crop((max(0, x0 - 60), max(0, y0 - 40), min(im.size[0], x1 + 60), min(im.size[1], y1 + 40)))
+        else:
+            c = im.copy()
+        c.thumbnail((560, 300))
+        full = im.copy()
+        if box:
+            ImageDraw.Draw(full).rectangle(box, outline=(220, 30, 30), width=max(4, im.size[0] // 200))
+        full.thumbnail((380, 300))
+        self._imgs = [ImageTk.PhotoImage(c), ImageTk.PhotoImage(full)]
+        self.src1.configure(image=self._imgs[0])
+        self.src2.configure(image=self._imgs[1])
+
+    def _show_source(self):
+        r = self._row()
+        if r and r.page:
+            self._show(r.page, r.box)
+
+    def _show_spot(self):
+        sp = self._spot()
+        if sp:
+            self._show(sp.pid, sp.box)
+
+    def open_viewer(self):
+        if self._cur:
+            Viewer(self, self._cur[0], self._cur[1], self._cur[2])
+
+    # ---------------------------------------------------------------- 修正・追加
+    def approve(self):
+        r = self._row()
+        if r:
+            self.pj.approve(self.cur_parcel, r.rid)
+            self._fill_rows()
+            self._fill_parcels()
+
+    def delete_rows(self):
+        sel = self.tree.selection()
+        if not sel or not self.cur_parcel:
+            return
+        n = len(sel)
+        if not messagebox.askyesno("行を削除", f"選んだ{n}行を削除します。\n(再読み取りしても復活しません。「削除した行を見る/戻す」で戻せます)"):
+            return
+        self.pj.delete_rows(self.cur_parcel, [int(i) for i in sel])
+        self._fill_rows()
+        self._fill_parcels()
+
+    def deleted_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("削除した行")
+        cols = ("地番", "変更年月日") + tuple(COLS[1:]) + ("元ファイル(頁)",)
+        tv = ttk.Treeview(dlg, columns=cols, show="headings", height=14)
+        for c in cols:
+            tv.heading(c, text=c)
+            tv.column(c, width=110 if c != "元ファイル(頁)" else 220)
+        tv.pack(fill="both", expand=True, padx=6, pady=6)
+
+        def fill():
+            tv.delete(*tv.get_children())
+            for i, d in enumerate(self.pj.deleted):
+                r = d["row"]
+                tv.insert("", "end", iid=str(i), values=(d["parcel"], r.date) +
+                          tuple(getattr(r, k) for k in COL_KEYS[1:]) + (self.pj.src_of(r),))
+        fill()
+
+        def restore():
+            s = sorted((int(i) for i in tv.selection()), reverse=True)
+            for i in s:
+                self.pj.restore_row(i)
+            fill()
+            self._fill_rows()
+            self._fill_parcels()
+        ttk.Button(dlg, text="選んだ行を元に戻す", command=restore).pack(pady=6)
+
+    def _crop_thumb(self, parent, pid, box):
+        pg = self._page(pid)
+        if not pg:
+            return None
+        im = Image.open(pg.image).convert("RGB")
+        if box:
+            x0, y0, x1, y1 = box
+            im = im.crop((max(0, x0 - 60), max(0, y0 - 40), min(im.size[0], x1 + 60), min(im.size[1], y1 + 40)))
+        im.thumbnail((620, 220))
+        ph = ImageTk.PhotoImage(im)
+        lab = ttk.Label(parent, image=ph, relief="sunken")
+        lab.image = ph
+        lab.bind("<Button-1>", lambda e: Viewer(self, pg.image, tuple(box) if box else None,
+                                                f"{Path(pg.file).name} {pg.index}頁"))
+        return lab
+
+    def edit_row(self):
+        r = self._row()
+        if not r:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title(f"{self.cur_parcel} の行を修正")
+        ttk.Label(dlg, text=f"元: {self.pj.src_of(r) or '(なし)'}  ※画像クリックで用紙全体を拡大").grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+        th = self._crop_thumb(dlg, r.page, r.box) if r.page else None
+        if th:
+            th.grid(row=1, column=0, columnspan=2, padx=6, pady=3)
+        ents = {}
+        for i, (c, k) in enumerate(zip(COLS, COL_KEYS)):
+            ttk.Label(dlg, text=c).grid(row=i + 2, column=0, sticky="e", padx=4, pady=2)
+            e = ttk.Entry(dlg, width=56)
+            e.insert(0, getattr(r, k))
+            e.grid(row=i + 2, column=1, padx=4)
+            ents[k] = e
+        n = len(COLS) + 2
+        ttk.Label(dlg, text="「保存」すると確認済み(高)になり、直した読みは元ファイル・頁つきで辞書に覚えられます。\n"
+                            "分筆欄は「1，2，3へ」「1から」の形で入力します。").grid(row=n, column=0, columnspan=2, pady=4)
+
+        def save():
+            self.pj.edit(self.cur_parcel, r.rid, **{k: e.get().strip() for k, e in ents.items()})
+            dlg.destroy()
+            self._fill_rows()
+            self._fill_parcels()
+        ttk.Button(dlg, text="保存", command=save).grid(row=n + 1, column=1, sticky="e", pady=6, padx=6)
+
+    def add_row_dialog(self, parcel=None, pid="", box=None):
+        dlg = tk.Toplevel(self)
+        dlg.title("行を追加")
+        pages = [f"{p.pid}  {Path(p.file).name} {p.index}頁" for p in self.pj.pages]
+        ttk.Label(dlg, text="地番").grid(row=0, column=0, sticky="e", padx=4, pady=3)
+        cp = ttk.Combobox(dlg, values=list(self.pj.parcels), width=30)
+        cp.set(parcel if parcel is not None else (self.cur_parcel or ""))
+        cp.grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(dlg, text="元のページ").grid(row=1, column=0, sticky="e", padx=4, pady=3)
+        pc = ttk.Combobox(dlg, values=pages, width=60, state="readonly")
+        pc.grid(row=1, column=1, sticky="w", padx=4)
+        if pid:
+            for v in pages:
+                if v.startswith(pid + " "):
+                    pc.set(v)
+        thbox = ttk.Frame(dlg)
+        thbox.grid(row=2, column=0, columnspan=2)
+        if pid:
+            t = self._crop_thumb(thbox, pid, box)
+            if t:
+                t.pack()
+        ents = {}
+        for i, (c, k) in enumerate(zip(COLS, COL_KEYS)):
+            ttk.Label(dlg, text=c).grid(row=i + 3, column=0, sticky="e", padx=4, pady=2)
+            e = ttk.Entry(dlg, width=56)
+            e.grid(row=i + 3, column=1, padx=4)
+            ents[k] = e
+        n = len(COLS) + 3
+        ttk.Label(dlg, text="日付は S45.9.11 / S45. / M30 の形。分岐は「1，2，3へ」「1から」。").grid(
+            row=n, column=0, columnspan=2)
+
+        def save():
+            if not cp.get().strip():
+                messagebox.showwarning("行を追加", "地番を入れてください。")
+                return
+            if not any(e.get().strip() for k, e in ents.items() if k != "date"):
+                messagebox.showwarning("行を追加", "日付以外の欄を1つは入れてください。")
+                return
+            sel = pc.get().split()[0] if pc.get() else pid
+            self.pj.add_row(cp.get().strip(), {k: e.get() for k, e in ents.items()}, sel, box if sel == pid else None)
+            dlg.destroy()
+            self.cur_parcel = cp.get().strip()
+            self._fill_parcels()
+            self._fill_spots()
+        ttk.Button(dlg, text="追加", command=save).grid(row=n + 1, column=1, sticky="e", pady=6, padx=6)
+
+    def add_from_spot(self):
+        sp = self._spot()
+        if sp:
+            self.add_row_dialog(sp.parcel if sp.parcel in self.pj.parcels else "", sp.pid, sp.box)
+
+    def drop_spot(self):
+        sp = self._spot()
+        if sp:
+            self.pj.resolve_spot(sp.pid, sp.box)
+            self.pj.save()
+            self._fill_spots()
+
+    # ---------------------------------------------------------------- AI相談セット
+    EXPLAIN_SET = (
+        "【AIに渡すもの(各セットごとに2つ)】\n"
+        "  1. セットのフォルダにある画像(images.png)を添付する\n"
+        "  2. 同じフォルダの prompt.txt を開き、中の文章を全部コピーしてAIのチャットに貼る\n"
+        "  ※ フォルダごと渡す必要はありません(set.json と answer.txt はこのアプリ用)\n\n"
+        "【アプリに取り込むもの】\n"
+        "  ・AIが返した回答の文章(【1】【2】…の形)だけ\n"
+        "  ・取り込むとき、そのセットのフォルダ(set.json がある所)を選ぶ\n"
+        "  ・回答は「AIの回答を取り込む」の貼り付け欄に貼る(answer.txt に貼って保存しておき、\n"
+        "    「テキストファイルから」で読み込んでもよい)\n"
+        "  ・取り込んだ回答は確度「中」まで。画像と見比べて承認すると「高」になる")
+
+    def make_sets(self):
+        if not self.pj.spots:
+            messagebox.showinfo("AI相談セット", "AIに相談する箇所はありません。")
+            return
+        out = filedialog.askdirectory(title="セットの保存先", initialdir=self.settings.last_output_dir or None)
+        if not out:
+            return
+        self.settings.last_output_dir = out
+        self.settings.save()
+        sets = self.pj.make_ai_sets(Path(out))
+        dlg = tk.Toplevel(self)
+        dlg.title(f"AI相談セット {len(sets)}個を作りました")
+        ttk.Label(dlg, text=self.EXPLAIN_SET, justify="left").pack(padx=10, pady=8, anchor="w")
+        lb = tk.Listbox(dlg, height=min(12, len(sets)), width=80, exportselection=False)
+        for s in sets:
+            lb.insert("end", f"{Path(s['dir']).name}   {len(s['spots'])}箇所   画像{len(s['images'])}枚")
+        lb.pack(padx=10, fill="x")
+        lb.selection_set(0)
+        bt = ttk.Frame(dlg)
+        bt.pack(pady=8)
+
+        def cur():
+            s = lb.curselection()
+            return sets[s[0] if s else 0]
+
+        def copy_prompt():
+            self.clipboard_clear()
+            self.clipboard_append(cur()["prompt"])
+            self.status.set("prompt の文章をコピーしました。AIのチャットに貼ってください。")
+        ttk.Button(bt, text="選んだセットのフォルダを開く", command=lambda: open_folder(cur()["dir"])).pack(side="left", padx=4)
+        ttk.Button(bt, text="prompt の文章をコピー", command=copy_prompt).pack(side="left", padx=4)
+        ttk.Button(bt, text="閉じる", command=dlg.destroy).pack(side="left", padx=4)
+
+    def import_answer(self):
+        d = filedialog.askdirectory(title="取り込むセットのフォルダ(set.json がある所)",
+                                    initialdir=self.settings.last_output_dir or None)
+        if not d:
+            return
+        if not (Path(d) / "set.json").exists():
+            messagebox.showwarning("取り込み", "このフォルダに set.json がありません。AI相談セットのフォルダを選んでください。")
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title(f"AIの回答を貼り付け: {Path(d).name}")
+        ttk.Label(dlg, text="AIが返した回答の文章(【1】【2】…の形)を貼ってください。画像やプロンプトは不要です。\n"
+                            "answer.txt に貼って保存した場合は「テキストファイルから」で読み込めます。",
+                  justify="left").pack(padx=8, pady=4, anchor="w")
+        t = scrolledtext.ScrolledText(dlg, width=90, height=26)
+        t.pack(padx=6, pady=6)
+        bt = ttk.Frame(dlg)
+        bt.pack(fill="x", pady=4)
+
+        def from_file():
+            f = filedialog.askopenfilename(initialdir=d, filetypes=[("テキスト", "*.txt"), ("すべて", "*.*")])
+            if f:
+                t.delete("1.0", "end")
+                t.insert("1.0", Path(f).read_text(encoding="utf-8", errors="replace"))
+
+        def go():
+            log = self.pj.import_answer(Path(d), t.get("1.0", "end"))
+            dlg.destroy()
+            self._fill_parcels()
+            self._fill_spots()
+            messagebox.showinfo("取り込み結果", "\n".join(log) or "反映された回答はありません。")
+        ttk.Button(bt, text="テキストファイルから", command=from_file).pack(side="left", padx=6)
+        ttk.Button(bt, text="取り込む", command=go).pack(side="right", padx=6)
+
+    # ---------------------------------------------------------------- 出力ほか
+    def pages_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("ページ一覧")
+        cols = ("ページ", "元ファイル", "頁", "種類", "地番", "除外")
+        tv = ttk.Treeview(dlg, columns=cols, show="headings", height=20)
+        for c, w in zip(cols, (60, 280, 40, 90, 110, 60)):
+            tv.heading(c, text=c)
+            tv.column(c, width=w)
+        tv.pack(fill="both", expand=True, padx=6, pady=6)
+
+        def fill():
+            tv.delete(*tv.get_children())
+            for p in self.pj.pages:
+                tv.insert("", "end", iid=p.pid, values=(p.pid, Path(p.file).name, p.index, p.doc_type,
+                          p.parcel + ("(推測)" if p.parcel_guess else ""), "除外" if p.excluded else ""))
+        fill()
+
+        def view(_=None):
+            s = tv.selection()
+            pg = self._page(s[0]) if s else None
+            if pg:
+                Viewer(self, pg.image, None, f"{Path(pg.file).name} {pg.index}頁")
+        tv.bind("<Double-1>", view)
+        f = ttk.Frame(dlg)
+        f.pack(fill="x", padx=6, pady=4)
+        ttk.Label(f, text="地番").pack(side="left")
+        e = ttk.Entry(f, width=14)
+        e.pack(side="left", padx=4)
+        cb = ttk.Combobox(f, values=DOC_TYPES, width=10, state="readonly")
+        cb.pack(side="left", padx=4)
+        ex = tk.BooleanVar()
+        ttk.Checkbutton(f, text="除外", variable=ex).pack(side="left")
+
+        def apply():
+            s = tv.selection()
+            for pid in s:
+                self.pj.set_page(pid, parcel=e.get() or None, doc_type=cb.get() or None,
+                                 excluded=True if ex.get() else None)
+            fill()
+            self._fill_parcels()
+            self._fill_spots()
+        ttk.Button(f, text="選んだページに反映して再解析", command=apply).pack(side="left", padx=8)
+        ttk.Label(f, text="(ダブルクリックでページを拡大表示)").pack(side="left")
+
+    def export(self):
+        if not self.pj.parcels:
+            messagebox.showinfo("出力", "先に資料を読み取ってください。")
+            return
+        f = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile="転記表.xlsx",
+                                         initialdir=self.settings.last_output_dir or None,
+                                         filetypes=[("Excel", "*.xlsx")])
+        if not f:
+            return
+        base = None
+        if messagebox.askyesno("出力", "既存の転記表に追記しますか?\n(はい: 既存の転記表を選ぶ / いいえ: 新規に作る)"):
+            base = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx")])
+        self.pj.export(f, base or None)
+        messagebox.showinfo("出力", f"出力しました:\n{f}\n要確認の項目は「確認メモ」シートにあります(元ファイル・頁つき)。")
+
+    def learn_xlsx(self):
+        f = filedialog.askopenfilename(filetypes=[("Excel", "*.xlsx")])
+        if f:
+            n = self.pj.dic.learn_workbook(f)
+            messagebox.showinfo("辞書", f"{n}件を辞書に追加しました。")
+
+    def settings_dialog(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("設定")
+        fields = [("所在(B1に入る文字)", "address_prefix"), ("OCRエンジンの場所", "engines_dir"),
+                  ("OCR用Pythonのパス(空欄なら自動)", "engine_python"), ("AI相談セット1回の最大件数", "batch_size")]
+        ents = {}
+        for i, (lab, k) in enumerate(fields):
+            ttk.Label(dlg, text=lab).grid(row=i, column=0, sticky="e", padx=4, pady=3)
+            e = ttk.Entry(dlg, width=60)
+            e.insert(0, str(getattr(self.settings, k)))
+            e.grid(row=i, column=1, padx=4)
+            ents[k] = e
+        paint = tk.BooleanVar(value=self.settings.paint_cells)
+        ttk.Checkbutton(dlg, text="要確認のセルを色付けする(元の様式から変わります)", variable=paint).grid(
+            row=len(fields), column=1, sticky="w")
+
+        def save():
+            for k, e in ents.items():
+                v = e.get().strip()
+                setattr(self.settings, k, int(v) if k == "batch_size" and v.isdigit() else v)
+            self.settings.paint_cells = paint.get()
+            self.settings.save()
+            dlg.destroy()
+        ttk.Button(dlg, text="保存", command=save).grid(row=len(fields) + 1, column=1, sticky="e", pady=6)
+
+
+if __name__ == "__main__":
+    try:
+        App().mainloop()
+    except Exception:
+        log_exc()
+        raise
