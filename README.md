@@ -1,7 +1,10 @@
 # 転記表作成アプリ
 
 ## かんたん導入(Windows)
-GitHub の **Releases** から `TenkihyoApp-windows.zip` をダウンロードして解凍し、`start.bat` をダブルクリックします。Python も git も不要です(Python とOCRエンジンを同梱)。
+GitHub の **Releases** から `TenkihyoSetup.exe` をダウンロードして実行します。ユーザーのフォルダに入り(管理者権限は不要)、デスクトップに「転記表作成アプリ」のアイコンができます。Python も git も不要です(Python とOCRエンジンを同梱)。
+- 初回に Windows の SmartScreen が警告したら「詳細情報 → 実行」。
+- 新しい版は上から入れ直せます。辞書や作業データ(`data`)は消えません。
+- 辞書の共有: メニュー「辞書」→「辞書を書き出す / 取り込む(足し合わせ)」。
 以下の「使い方」は、ソースから動かす場合は `setup_windows.bat` → `run.bat` で始めます。
 
 登記簿(現行の全部事項証明書)・旧登記簿・土地台帳のPDF/画像を入れると、表題部と甲区を「転記表」Excel(地番ごとに1シート)にまとめます。

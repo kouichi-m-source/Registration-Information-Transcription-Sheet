@@ -122,9 +122,69 @@ class App(tk.Tk):
         self._imgs = [None, None]
         self._cur = None             # (image_path, box)
         self.report_callback_exception = self._cb_exc
+        self._icon()
+        self._menu()
         self._ui()
         self._fill_parcels()
         self._fill_spots()
+
+    def _icon(self):
+        try:
+            self._icon_img = ImageTk.PhotoImage(Image.open(APP / "assets" / "icon.png"))
+            self.iconphoto(True, self._icon_img)
+            if sys.platform == "win32":
+                self.iconbitmap(str(APP / "assets" / "icon.ico"))
+        except Exception:
+            pass
+
+    def _menu(self):
+        bar = tk.Menu(self)
+        m = tk.Menu(bar, tearoff=0)
+        m.add_command(label="辞書を書き出す…", command=self.dict_export)
+        m.add_command(label="辞書を取り込む(足し合わせ)…", command=self.dict_import)
+        m.add_separator()
+        m.add_command(label="既存の転記表から辞書を作る…", command=self.learn_xlsx)
+        m.add_command(label="辞書のフォルダを開く", command=lambda: open_folder(self.pj.dic.path.parent))
+        bar.add_cascade(label="辞書", menu=m)
+        h = tk.Menu(bar, tearoff=0)
+        h.add_command(label="このアプリについて(ライセンス表記)", command=self.about)
+        bar.add_cascade(label="ヘルプ", menu=h)
+        self.config(menu=bar)
+
+    def dict_export(self):
+        f = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="辞書.csv",
+                                         filetypes=[("CSV", "*.csv")])
+        if f:
+            n = self.pj.dic.export_to(f)
+            messagebox.showinfo("辞書を書き出す", f"{n}件を書き出しました。\n{f}\n\n"
+                                "※ 所有者名などが含まれます。渡す相手を確認してください。")
+
+    def dict_import(self):
+        f = filedialog.askopenfilename(filetypes=[("CSV", "*.csv"), ("すべて", "*.*")])
+        if not f:
+            return
+        if not messagebox.askyesno("辞書を取り込む", "選んだ辞書を、今の辞書に足し合わせます(上書きはしません)。\nよろしいですか?"):
+            return
+        try:
+            a, mg, sk = self.pj.dic.import_from(f)
+        except Exception as e:
+            messagebox.showerror("辞書を取り込む", f"読み込めませんでした: {e}")
+            return
+        messagebox.showinfo("辞書を取り込む", f"新しい項目: {a}件\n回数を合算した項目: {mg}件\n読み飛ばした行: {sk}件")
+
+    def about(self):
+        txt = ""
+        for name in ("NOTICE.txt", "LICENSE"):
+            p = APP / name
+            if p.exists():
+                txt += p.read_text(encoding="utf-8", errors="replace") + "\n\n"
+        dlg = tk.Toplevel(self)
+        dlg.title("このアプリについて")
+        t = scrolledtext.ScrolledText(dlg, width=90, height=24)
+        t.pack(padx=6, pady=6)
+        t.insert("1.0", "転記表作成アプリ\nOCRエンジンは国立国会図書館の NDLOCR-Lite / NDL古典籍OCR-Lite(CC BY 4.0)を使用しています。\n\n"
+                 + (txt or "(ライセンス表記ファイルが見つかりません)"))
+        t.configure(state="disabled")
 
     def _cb_exc(self, et, ev, tb):                  # after()内の例外も記録する
         LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +203,6 @@ class App(tk.Tk):
         ttk.Button(top, text="AIの回答を取り込む", command=self.import_answer).pack(side="left")
         ttk.Button(top, text="③ 転記表Excelを出力", command=self.export).pack(side="left", padx=12)
         ttk.Button(top, text="設定", command=self.settings_dialog).pack(side="right")
-        ttk.Button(top, text="辞書に既存の転記表を取り込む", command=self.learn_xlsx).pack(side="right", padx=4)
         ttk.Button(top, text="ページ一覧(地番・種類の修正)", command=self.pages_dialog).pack(side="right", padx=4)
         self.prog = ttk.Progressbar(self, mode="determinate")
         self.prog.pack(fill="x", padx=6)

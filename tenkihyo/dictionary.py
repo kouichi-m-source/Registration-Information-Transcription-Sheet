@@ -46,6 +46,44 @@ class Dictionary:
             for (k, a, b), n in sorted(self.rows.items()):
                 w.writerow([k, a, b, n, self.src.get((k, a, b), "")])
 
+    # ---- 書き出し・取り込み(共有用)
+    def export_to(self, path) -> int:
+        """辞書を1つのCSVに書き出す。戻り値: 件数"""
+        self.save()
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["kind", "wrong", "right", "count", "source"])
+            for (k, a, b), n in sorted(self.rows.items()):
+                w.writerow([k, a, b, n, self.src.get((k, a, b), "")])
+        return len(self.rows)
+
+    def import_from(self, path) -> Tuple[int, int, int]:
+        """他の人の辞書を足し合わせる(上書きしない)。戻り値 (新しい項目, 回数を合算した項目, 読み飛ばした行)"""
+        added = merged = skipped = 0
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                try:
+                    key = (r["kind"].strip(), (r["wrong"] or "").strip(), (r["right"] or "").strip())
+                    n = int(r.get("count") or 0)
+                except Exception:
+                    skipped += 1
+                    continue
+                if key[0] not in ("name", "chimoku", "term") or not key[2]:
+                    skipped += 1
+                    continue
+                if key in self.rows:
+                    if n:
+                        self.rows[key] += n
+                        merged += 1
+                else:
+                    self.rows[key] = n
+                    added += 1
+                if r.get("source") and key not in self.src:
+                    self.src[key] = r["source"]
+        self.save()
+        return added, merged, skipped
+
     # ---- 学習
     def learn(self, kind: str, wrong: str, right: str, source: str = ""):
         """人が直した結果を覚える。wrong が空なら「正しい語」として登録。"""

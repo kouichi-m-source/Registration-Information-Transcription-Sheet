@@ -1,4 +1,4 @@
-name: build-portable
+name: build-installer
 
 on:
   workflow_dispatch:
@@ -30,7 +30,7 @@ jobs:
           git clone --depth 1 https://github.com/ndl-lab/ndlocr-lite.git engines/ndlocr-lite
           git clone --depth 1 https://github.com/ndl-lab/ndlkotenocr-lite.git engines/ndlkotenocr-lite
 
-      - name: Smoke test
+      - name: Smoke test (OCR engine)
         shell: pwsh
         run: |
           python -c "import tkinter, PIL, pypdfium2, openpyxl, cv2, onnxruntime, yaml, lxml; print('imports ok')"
@@ -42,44 +42,54 @@ jobs:
           Pop-Location
           if (-not (Test-Path smoke_out/a.json)) { throw "OCR engine produced no output" }
 
-      - name: Assemble portable folder
+      - name: Assemble app folder
         shell: pwsh
         run: |
-          $name = "TenkihyoApp"
-          $dst = "dist/$name"
+          $dst = "dist/TenkihyoApp"
           New-Item -ItemType Directory -Force $dst | Out-Null
           Copy-Item tenkihyo_app.pyw, README.md, requirements.txt, LICENSE $dst
-          Copy-Item -Recurse tenkihyo, templates, engines $dst
+          Copy-Item -Recurse tenkihyo, templates, assets, engines $dst
           Get-ChildItem $dst/engines -Recurse -Directory -Filter .git | Remove-Item -Recurse -Force
           $py = Split-Path (Get-Command python).Source
           Copy-Item -Recurse $py "$dst/python"
           Get-ChildItem "$dst/python" -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
           Remove-Item -Recurse -Force "$dst/python/Lib/test" -ErrorAction SilentlyContinue
           Remove-Item -Recurse -Force "$dst/python/Lib/idlelib" -ErrorAction SilentlyContinue
-          # launcher (ASCII only, CRLF)
-          $bat = "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"%~dp0python\pythonw.exe`" `"%~dp0tenkihyo_app.pyw`"`r`n"
-          [IO.File]::WriteAllText("$dst/start.bat", $bat, [Text.Encoding]::ASCII)
           @"
           This app bundles the following third-party software.
           - NDLOCR-Lite (https://github.com/ndl-lab/ndlocr-lite)  CC BY 4.0, National Diet Library, Japan
           - NDL Koten OCR-Lite (https://github.com/ndl-lab/ndlkotenocr-lite)  CC BY 4.0, National Diet Library, Japan
           - Python and the packages listed in requirements.txt under their own licenses.
           "@ | Set-Content -Encoding UTF8 "$dst/NOTICE.txt"
-          Compress-Archive -Path $dst -DestinationPath "$name-windows.zip" -CompressionLevel Optimal
+          & "$dst/python/python.exe" -c "import sys; sys.path.insert(0,'$dst'); import tkinter, tenkihyo.project; print('portable ok')"
 
-      - name: Smoke test the portable folder
+      - name: Build installer (Inno Setup)
         shell: pwsh
         run: |
-          $p = "dist/TenkihyoApp/python/python.exe"
-          & $p -c "import sys; sys.path.insert(0,'dist/TenkihyoApp'); import tkinter, tenkihyo.project; print('portable ok', sys.executable)"
+          choco install innosetup -y --no-progress
+          $v = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.0.$env:GITHUB_RUN_NUMBER" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$v" "/DSourceDir=$PWD\dist\TenkihyoApp" installer/TenkihyoSetup.iss
+          if (-not (Test-Path out/TenkihyoSetup.exe)) { throw "installer was not built" }
+          Get-Item out/TenkihyoSetup.exe | Select-Object Name, Length
+
+      - name: Test the installer (silent install)
+        shell: pwsh
+        run: |
+          $inst = Join-Path $env:RUNNER_TEMP "inst"
+          Start-Process out/TenkihyoSetup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=desktopicon","/DIR=$inst" -Wait
+          if (-not (Test-Path "$inst/python/pythonw.exe")) { throw "install failed: pythonw.exe missing" }
+          & "$inst/python/python.exe" -c "import sys; sys.path.insert(0,r'$inst'); import tkinter, tenkihyo.project; print('installed app ok')"
+          $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "転記表作成アプリ.lnk"
+          Write-Host "desktop shortcut exists: $(Test-Path $lnk)"
+          Get-ChildItem $inst | Select-Object -ExpandProperty Name
 
       - uses: actions/upload-artifact@v4
         with:
-          name: TenkihyoApp-windows
-          path: TenkihyoApp-windows.zip
+          name: TenkihyoSetup
+          path: out/TenkihyoSetup.exe
 
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: TenkihyoApp-windows.zip
+          files: out/TenkihyoSetup.exe
