@@ -1,0 +1,85 @@
+name: build-portable
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install packages
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Get OCR engines (NDL, CC BY 4.0)
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/ndl-lab/ndlocr-lite.git engines/ndlocr-lite
+          git clone --depth 1 https://github.com/ndl-lab/ndlkotenocr-lite.git engines/ndlkotenocr-lite
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          python -c "import tkinter, PIL, pypdfium2, openpyxl, cv2, onnxruntime, yaml, lxml; print('imports ok')"
+          python -c "import sys; sys.path.insert(0,'.'); import tenkihyo.project; print('app ok')"
+          New-Item -ItemType Directory -Force smoke_in, smoke_out | Out-Null
+          python -c "from PIL import Image, ImageDraw; im=Image.new('RGB',(900,300),'white'); d=ImageDraw.Draw(im); d.text((20,20),'3859-7 test',fill='black'); im.save('smoke_in/a.png')"
+          Push-Location engines/ndlocr-lite/src
+          python ocr.py --sourcedir ../../../smoke_in --output ../../../smoke_out
+          Pop-Location
+          if (-not (Test-Path smoke_out/a.json)) { throw "OCR engine produced no output" }
+
+      - name: Assemble portable folder
+        shell: pwsh
+        run: |
+          $name = "TenkihyoApp"
+          $dst = "dist/$name"
+          New-Item -ItemType Directory -Force $dst | Out-Null
+          Copy-Item tenkihyo_app.pyw, README.md, requirements.txt, LICENSE $dst
+          Copy-Item -Recurse tenkihyo, templates, engines $dst
+          Get-ChildItem $dst/engines -Recurse -Directory -Filter .git | Remove-Item -Recurse -Force
+          $py = Split-Path (Get-Command python).Source
+          Copy-Item -Recurse $py "$dst/python"
+          Get-ChildItem "$dst/python" -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+          Remove-Item -Recurse -Force "$dst/python/Lib/test" -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force "$dst/python/Lib/idlelib" -ErrorAction SilentlyContinue
+          # launcher (ASCII only, CRLF)
+          $bat = "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"%~dp0python\pythonw.exe`" `"%~dp0tenkihyo_app.pyw`"`r`n"
+          [IO.File]::WriteAllText("$dst/start.bat", $bat, [Text.Encoding]::ASCII)
+          @"
+          This app bundles the following third-party software.
+          - NDLOCR-Lite (https://github.com/ndl-lab/ndlocr-lite)  CC BY 4.0, National Diet Library, Japan
+          - NDL Koten OCR-Lite (https://github.com/ndl-lab/ndlkotenocr-lite)  CC BY 4.0, National Diet Library, Japan
+          - Python and the packages listed in requirements.txt under their own licenses.
+          "@ | Set-Content -Encoding UTF8 "$dst/NOTICE.txt"
+          Compress-Archive -Path $dst -DestinationPath "$name-windows.zip" -CompressionLevel Optimal
+
+      - name: Smoke test the portable folder
+        shell: pwsh
+        run: |
+          $p = "dist/TenkihyoApp/python/python.exe"
+          & $p -c "import sys; sys.path.insert(0,'dist/TenkihyoApp'); import tkinter, tenkihyo.project; print('portable ok', sys.executable)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TenkihyoApp-windows
+          path: TenkihyoApp-windows.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TenkihyoApp-windows.zip

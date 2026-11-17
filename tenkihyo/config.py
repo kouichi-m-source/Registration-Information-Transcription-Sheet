@@ -42,7 +42,12 @@ class Settings:
             json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
 
     def python(self) -> str:
-        return self.engine_python or sys.executable
+        if self.engine_python:
+            return self.engine_python
+        exe = Path(sys.executable)
+        if exe.name.lower() == "pythonw.exe" and (exe.parent / "python.exe").exists():
+            return str(exe.parent / "python.exe")      # 画面なし起動でも、エンジンは python.exe で動かす
+        return sys.executable
 
 
 def ensure_dirs() -> None:
