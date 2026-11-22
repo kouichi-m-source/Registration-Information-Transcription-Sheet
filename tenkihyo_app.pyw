@@ -117,7 +117,8 @@ class App(tk.Tk):
         self.geometry("1360x860")
         self.settings = Settings.load()
         self.pj = Project(self.settings)
-        self.pj.load()
+        self._working = False        # 読み取りなどの処理中
+        self._startup_restore()
         self.cur_parcel = None
         self._imgs = [None, None]
         self._cur = None             # (image_path, box)
@@ -127,6 +128,102 @@ class App(tk.Tk):
         self._ui()
         self._fill_parcels()
         self._fill_spots()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.bind_all("<Control-s>", lambda e: self.file_save())
+        self.bind_all("<Control-o>", lambda e: self.file_open())
+        self._tick_title()
+
+    # ---------------------------------------------------------------- 起動・終了・保存ファイル
+    def _startup_restore(self):
+        if self.pj.startup():
+            if messagebox.askyesno("前回の作業を復元", "前回、アプリが正常に終了しなかったようです。\n"
+                                   "そのときの作業を復元しますか?\n\n"
+                                   "「いいえ」を選ぶと、その作業は破棄されます。"):
+                try:
+                    self.pj.restore_crashed()
+                except Exception:
+                    log_exc()
+                    messagebox.showerror("復元できませんでした", f"復元に失敗したため、空の状態で始めます。\n詳細: {LOG}")
+                    self.pj.discard_work()
+            else:
+                self.pj.discard_work()
+
+    def _tick_title(self):
+        name = self.pj.file.name if self.pj.file else "(未保存)"
+        mark = " *" if self.pj.dirty and self.pj.has_work else ""
+        t = f"転記表作成アプリ - {name}{mark}"
+        if self.title() != t:
+            self.title(t)
+        self.after(800, self._tick_title)
+
+    def _confirm_discard(self, what: str) -> bool:
+        """未保存の変更があれば確認する。続行してよければ True。"""
+        if self._working:
+            messagebox.showinfo(what, "読み取りなどの処理中です。終わってから操作してください。")
+            return False
+        if not (self.pj.dirty and self.pj.has_work):
+            return True
+        a = messagebox.askyesnocancel(what, "保存していない変更があります。保存しますか?\n\n"
+                                      "「いいえ」を選ぶと、編集中のデータは消えます。")
+        if a is None:
+            return False
+        if a:
+            return self.file_save()
+        return True
+
+    def file_save(self) -> bool:
+        if self.pj.file:
+            return self._save_to(self.pj.file)
+        return self.file_save_as()
+
+    def file_save_as(self) -> bool:
+        f = filedialog.asksaveasfilename(defaultextension=".tenkihyo", initialfile="作業.tenkihyo",
+                                         filetypes=[("転記表の作業ファイル", "*.tenkihyo")])
+        return self._save_to(f) if f else False
+
+    def _save_to(self, f) -> bool:
+        try:
+            self.pj.save_file(f)
+        except Exception as e:
+            log_exc()
+            messagebox.showerror("保存できませんでした", f"{e}\n\n詳細: {LOG}")
+            return False
+        self.status.set(f"保存しました: {f}")
+        return True
+
+    def file_open(self):
+        if not self._confirm_discard("開く"):
+            return
+        f = filedialog.askopenfilename(filetypes=[("転記表の作業ファイル", "*.tenkihyo"), ("すべて", "*.*")])
+        if not f:
+            return
+        try:
+            self.pj.open_file(f)
+        except Exception as e:
+            log_exc()
+            self.pj.discard_work()
+            messagebox.showerror("開けませんでした", f"{e}\n\n詳細: {LOG}")
+        self._after_replace()
+        self.status.set(f"開きました: {f}")
+
+    def file_new(self):
+        if not self._confirm_discard("新規"):
+            return
+        self.pj.new_project()
+        self._after_replace()
+        self.status.set("新規の状態です")
+
+    def _after_replace(self):
+        self.cur_parcel = None
+        self._fill_parcels()
+        self._fill_rows()
+        self._fill_spots()
+
+    def on_close(self):
+        if not self._confirm_discard("終了"):
+            return
+        self.pj.close_session()
+        self.destroy()
 
     def _icon(self):
         try:
@@ -139,6 +236,14 @@ class App(tk.Tk):
 
     def _menu(self):
         bar = tk.Menu(self)
+        fm = tk.Menu(bar, tearoff=0)
+        fm.add_command(label="新規", command=self.file_new)
+        fm.add_command(label="開く…  (Ctrl+O)", command=self.file_open)
+        fm.add_command(label="上書き保存  (Ctrl+S)", command=self.file_save)
+        fm.add_command(label="名前を付けて保存…", command=self.file_save_as)
+        fm.add_separator()
+        fm.add_command(label="終了", command=self.on_close)
+        bar.add_cascade(label="ファイル", menu=fm)
         m = tk.Menu(bar, tearoff=0)
         m.add_command(label="辞書を書き出す…", command=self.dict_export)
         m.add_command(label="辞書を取り込む(足し合わせ)…", command=self.dict_import)
@@ -198,7 +303,7 @@ class App(tk.Tk):
         top.pack(fill="x")
         ttk.Button(top, text="① 資料を追加して読み取る", command=self.pick_files).pack(side="left")
         ttk.Button(top, text="フォルダから追加", command=self.pick_dir).pack(side="left", padx=4)
-        ttk.Button(top, text="全部消して新規", command=self.reset).pack(side="left", padx=4)
+        ttk.Button(top, text="新規", command=self.reset).pack(side="left", padx=4)
         ttk.Button(top, text="② AI相談セットを作る", command=self.make_sets).pack(side="left", padx=12)
         ttk.Button(top, text="AIの回答を取り込む", command=self.import_answer).pack(side="left")
         ttk.Button(top, text="③ 転記表Excelを出力", command=self.export).pack(side="left", padx=12)
@@ -284,13 +389,19 @@ class App(tk.Tk):
         self.after(0, f)
 
     def _run_bg(self, fn, done):
+        self._working = True
+
+        def finish(r, err):
+            self._working = False
+            done(r, err)
+
         def w():
             try:
                 r = fn()
-                self.after(0, lambda r=r: done(r, None))
+                self.after(0, lambda r=r: finish(r, None))
             except Exception as e:
                 log_exc()
-                self.after(0, lambda err=e: done(None, err))
+                self.after(0, lambda err=e: finish(None, err))
         threading.Thread(target=w, daemon=True).start()
 
     def pick_files(self):
@@ -322,12 +433,7 @@ class App(tk.Tk):
         self._run_bg(lambda: self.pj.add_files(paths, self._progress), done)
 
     def reset(self):
-        if messagebox.askyesno("全部消して新規", "読み込み済みのデータ・修正・手入力をすべて消します。よろしいですか?"):
-            self.pj.clear()
-            self.cur_parcel = None
-            self._fill_parcels()
-            self._fill_rows()
-            self._fill_spots()
+        self.file_new()
 
     # ---------------------------------------------------------------- 一覧
     def _fill_parcels(self):

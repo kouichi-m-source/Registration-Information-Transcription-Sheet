@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """作業の全体(取り込み→OCR→仕分け→解析→整合性→出力)と、作業状態の保存。"""
 import json
+import os
 import shutil
+import zipfile
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -39,9 +41,13 @@ class Project:
         self.notes: List[str] = []
         self.deleted: List[dict] = []          # 削除した行 [{"parcel":, "row":Row}]
         self.dic = Dictionary()
+        self.dirty = False                     # 最後にファイルへ保存してから変更があるか
+        self.file: Optional[Path] = None       # いま開いている保存ファイル
 
     # ------------------------------------------------ 保存
     def save(self):
+        """作業用フォルダへの自動保存(異常終了からの復元用)。変更ありの印も付ける。"""
+        self.dirty = True
         d = {"pages": [asdict(p) for p in self.pages],
              "parcels": {k: asdict(v) for k, v in self.parcels.items()},
              "spots": [asdict(s) for s in self.spots], "notes": self.notes,
@@ -80,6 +86,99 @@ class Project:
             self.deleted.append({"parcel": d["parcel"], "row": Row(**r)})
         return True
 
+    # ------------------------------------------------ 保存ファイル(.tenkihyo) / 起動・終了の扱い
+    @property
+    def has_work(self) -> bool:
+        return bool(self.pages or self.parcels or self.deleted)
+
+    @property
+    def _marker(self) -> Path:
+        return self.work / ".running"
+
+    def startup(self) -> bool:
+        """起動時に呼ぶ。前回が異常終了で作業が残っていれば True(復元するかは呼び出し側が決める)。
+        それ以外は作業用フォルダを空にして始める。"""
+        crashed = self._marker.exists() and (self.work / "project.json").exists()
+        if crashed:
+            try:
+                crashed = bool(json.loads((self.work / "project.json").read_text(encoding="utf-8")).get("pages"))
+            except Exception:
+                crashed = False
+        if not crashed:
+            self.discard_work()
+        self._marker.write_text("running", encoding="utf-8")
+        return crashed
+
+    def restore_crashed(self) -> bool:
+        ok = self.load()
+        self.dirty = ok
+        return ok
+
+    def discard_work(self):
+        """編集中のデータを捨てて空にする(辞書には触れない)。"""
+        self.pages, self.parcels, self.spots, self.notes, self.deleted = [], {}, [], [], []
+        for sub in ("pages", "cache"):
+            shutil.rmtree(self.work / sub, ignore_errors=True)
+        try:
+            (self.work / "project.json").unlink()
+        except OSError:
+            pass
+        self.dirty = False
+        self.file = None
+
+    def close_session(self):
+        """正常終了: 作業用フォルダを空にして印を消す。"""
+        self.discard_work()
+        try:
+            self._marker.unlink()
+        except OSError:
+            pass
+
+    def new_project(self):
+        self.discard_work()
+
+    def save_file(self, path) -> Path:
+        """いまの作業(行・承認・削除履歴・未読領域・ページ画像)を1ファイルに保存する。"""
+        path = Path(path)
+        self.save()
+        d = json.loads((self.work / "project.json").read_text(encoding="utf-8"))
+        for pg in d["pages"]:
+            pg["image"] = "pages/" + Path(pg["image"]).name
+        d["format"] = 1
+        tmp = path.with_name(path.name + ".tmp")
+        with zipfile.ZipFile(tmp, "w") as z:
+            z.writestr("project.json", json.dumps(d, ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED)
+            for pg in self.pages:
+                im = Path(pg.image)
+                if im.exists():
+                    z.write(im, "pages/" + im.name, compress_type=zipfile.ZIP_STORED)
+        os.replace(tmp, path)
+        self.file = path
+        self.dirty = False
+        return path
+
+    def open_file(self, path) -> None:
+        """保存ファイルを開く(いまの作業は捨てる)。"""
+        path = Path(path)
+        with zipfile.ZipFile(path) as z:
+            d = json.loads(z.read("project.json").decode("utf-8"))
+            if "pages" not in d:
+                raise ValueError("転記表作成アプリの保存ファイルではありません")
+            self.discard_work()
+            pages_dir = self.work / "pages"
+            pages_dir.mkdir(parents=True, exist_ok=True)
+            for name in z.namelist():
+                if name.startswith("pages/") and not name.endswith("/"):
+                    out = pages_dir / Path(name).name          # 階層は作らない(安全のため)
+                    out.write_bytes(z.read(name))
+        for pg in d["pages"]:
+            pg["image"] = str(pages_dir / Path(pg["image"]).name)
+        d.pop("format", None)
+        (self.work / "project.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        self.load()
+        self.file = path
+        self.dirty = False
+
     # ------------------------------------------------ 実行
     def clear(self):
         """読み込み済みのデータをすべて消す(新規にやり直す)。"""
@@ -87,6 +186,7 @@ class Project:
         shutil.rmtree(self.work / "pages", ignore_errors=True)
         shutil.rmtree(self.work / "cache", ignore_errors=True)
         self.save()
+        self.dirty = False
 
     def run(self, paths, progress: Optional[Progress] = None):
         """新規に読み込む(既存のデータは消す)。"""
