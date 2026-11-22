@@ -237,6 +237,12 @@ class App(tk.Tk):
     def _menu(self):
         bar = tk.Menu(self)
         fm = tk.Menu(bar, tearoff=0)
+        fm.add_command(label="資料を追加して読み取る…", command=self.pick_files)
+        fm.add_command(label="資料をフォルダごと追加して読み取る…", command=self.pick_dir)
+        fm.add_command(label="AI相談セットを出力", command=self.make_sets)
+        fm.add_command(label="AIの回答を取り込む…", command=self.import_answer)
+        fm.add_command(label="転記表Excelを出力…", command=self.export)
+        fm.add_separator()
         fm.add_command(label="新規", command=self.file_new)
         fm.add_command(label="開く…  (Ctrl+O)", command=self.file_open)
         fm.add_command(label="上書き保存  (Ctrl+S)", command=self.file_save)
@@ -299,18 +305,8 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- UI
     def _ui(self):
-        top = ttk.Frame(self, padding=6)
-        top.pack(fill="x")
-        ttk.Button(top, text="① 資料を追加して読み取る", command=self.pick_files).pack(side="left")
-        ttk.Button(top, text="フォルダから追加", command=self.pick_dir).pack(side="left", padx=4)
-        ttk.Button(top, text="新規", command=self.reset).pack(side="left", padx=4)
-        ttk.Button(top, text="② AI相談セットを作る", command=self.make_sets).pack(side="left", padx=12)
-        ttk.Button(top, text="AIの回答を取り込む", command=self.import_answer).pack(side="left")
-        ttk.Button(top, text="③ 転記表Excelを出力", command=self.export).pack(side="left", padx=12)
-        ttk.Button(top, text="設定", command=self.settings_dialog).pack(side="right")
-        ttk.Button(top, text="ページ一覧(地番・種類の修正)", command=self.pages_dialog).pack(side="right", padx=4)
         self.prog = ttk.Progressbar(self, mode="determinate")
-        self.prog.pack(fill="x", padx=6)
+        self.prog.pack(fill="x", padx=6, pady=(6, 0))
         self.status = tk.StringVar(value="資料(PDF・JPEG等)を選んでください。読み込むたびに追加されます。")
         ttk.Label(self, textvariable=self.status).pack(fill="x", padx=8)
 
@@ -327,6 +323,14 @@ class App(tk.Tk):
         pw.add(mid, weight=5)
         nb = ttk.Notebook(mid)
         nb.pack(fill="both", expand=True)
+        # ページ一覧・設定: タブの行の右端に重ねて置く(1行ぶん節約)
+        st = ttk.Style()
+        st.configure("Small.TButton", padding=(8, 1))
+        bt = ttk.Frame(mid)
+        ttk.Button(bt, text="ページ一覧(地番・種類の修正)", style="Small.TButton",
+                   command=self.pages_dialog).pack(side="left", padx=(0, 4))
+        ttk.Button(bt, text="設定", style="Small.TButton", command=self.settings_dialog).pack(side="left")
+        bt.place(relx=1.0, x=-2, y=0, anchor="ne")
         # --- 転記表の行
         t1 = ttk.Frame(nb)
         nb.add(t1, text="転記表の行")
