@@ -16,6 +16,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from PIL import Image, ImageDraw, ImageTk
 
 from tenkihyo.config import DATA_DIR, Settings, ensure_dirs
+from tenkihyo.helptext import TOPICS
 from tenkihyo.model import COLS, COL_KEYS, DOC_TYPES
 from tenkihyo.project import Project
 
@@ -258,6 +259,8 @@ class App(tk.Tk):
         m.add_command(label="辞書のフォルダを開く", command=lambda: open_folder(self.pj.dic.path.parent))
         bar.add_cascade(label="辞書", menu=m)
         h = tk.Menu(bar, tearoff=0)
+        h.add_command(label="使い方", command=self.howto)
+        h.add_separator()
         h.add_command(label="このアプリについて(ライセンス表記)", command=self.about)
         bar.add_cascade(label="ヘルプ", menu=h)
         self.config(menu=bar)
@@ -282,6 +285,37 @@ class App(tk.Tk):
             messagebox.showerror("辞書を取り込む", f"読み込めませんでした: {e}")
             return
         messagebox.showinfo("辞書を取り込む", f"新しい項目: {a}件\n回数を合算した項目: {mg}件\n読み飛ばした行: {sk}件")
+
+    def howto(self):
+        if getattr(self, "_howto", None) and self._howto.winfo_exists():
+            self._howto.lift()
+            return
+        dlg = self._howto = tk.Toplevel(self)
+        dlg.title("使い方")
+        dlg.geometry("1120x680")
+        pw = ttk.PanedWindow(dlg, orient="horizontal")
+        pw.pack(fill="both", expand=True, padx=6, pady=6)
+        lb = tk.Listbox(pw, exportselection=False, width=28, font=("", 11), activestyle="none")
+        pw.add(lb, weight=0)
+        for name, _ in TOPICS:
+            lb.insert("end", name)
+        right = ttk.Frame(pw)
+        pw.add(right, weight=1)
+        t = scrolledtext.ScrolledText(right, wrap="word", font=("", 11), padx=10, pady=8, spacing1=2)
+        t.pack(fill="both", expand=True)
+
+        def show(_=None):
+            s = lb.curselection()
+            i = s[0] if s else 0
+            t.configure(state="normal")
+            t.delete("1.0", "end")
+            t.insert("1.0", TOPICS[i][0] + "\n\n" + TOPICS[i][1])
+            t.tag_add("h", "1.0", "1.end")
+            t.tag_configure("h", font=("", 14, "bold"), foreground="#1F3A5F")
+            t.configure(state="disabled")
+        lb.bind("<<ListboxSelect>>", show)
+        lb.selection_set(0)
+        show()
 
     def about(self):
         txt = ""
