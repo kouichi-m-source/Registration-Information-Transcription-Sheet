@@ -12,6 +12,7 @@ sys.path.insert(0, str(APP))
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import font as tkfont
 
 from PIL import Image, ImageDraw, ImageTk
 
@@ -216,6 +217,7 @@ class App(tk.Tk):
 
     def _after_replace(self):
         self.cur_parcel = None
+        self._show_address()
         self._fill_parcels()
         self._fill_rows()
         self._fill_spots()
@@ -251,6 +253,11 @@ class App(tk.Tk):
         fm.add_separator()
         fm.add_command(label="終了", command=self.on_close)
         bar.add_cascade(label="ファイル", menu=fm)
+        sm = tk.Menu(bar, tearoff=0)
+        sm.add_command(label="詳細設定…(OCRエンジンの場所など)", command=self.settings_dialog)
+        self._paint = tk.BooleanVar(value=self.settings.paint_cells)
+        sm.add_checkbutton(label="Excelで要確認のセルを色付けする", variable=self._paint, command=self._toggle_paint)
+        bar.add_cascade(label="設定", menu=sm)
         m = tk.Menu(bar, tearoff=0)
         m.add_command(label="辞書を書き出す…", command=self.dict_export)
         m.add_command(label="辞書を取り込む(足し合わせ)…", command=self.dict_import)
@@ -264,6 +271,10 @@ class App(tk.Tk):
         h.add_command(label="このアプリについて(ライセンス表記)", command=self.about)
         bar.add_cascade(label="ヘルプ", menu=h)
         self.config(menu=bar)
+
+    def _toggle_paint(self):
+        self.settings.paint_cells = bool(self._paint.get())
+        self.settings.save()
 
     def dict_export(self):
         f = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="辞書.csv",
@@ -348,44 +359,56 @@ class App(tk.Tk):
         pw.pack(fill="both", expand=True, padx=6, pady=6)
         left = ttk.Frame(pw)
         pw.add(left, weight=1)
+        af = ttk.LabelFrame(left, text="所在(B1に入る)")
+        af.pack(fill="x", pady=(0, 4))
+        self.addr = tk.Text(af, height=3, width=14, wrap="char", font=("", 10))
+        self.addr.pack(fill="x", padx=3, pady=3)
+        self.addr.bind("<KeyRelease>", lambda e: self._addr_edited())
         ttk.Label(left, text="地番").pack(anchor="w")
-        self.plist = tk.Listbox(left, exportselection=False, width=22)
+        self.plist = tk.Listbox(left, exportselection=False, width=14)
         self.plist.pack(fill="both", expand=True)
         self.plist.bind("<<ListboxSelect>>", lambda e: self._select_parcel())
+        ttk.Button(left, text="地番を修正…", command=self.rename_parcel_dialog).pack(fill="x", pady=(4, 0))
 
         mid = ttk.Frame(pw)
         pw.add(mid, weight=5)
         nb = ttk.Notebook(mid)
         nb.pack(fill="both", expand=True)
-        # ページ一覧・設定: タブの行の右端に重ねて置く(1行ぶん節約)
+        # ページ一覧: タブの行の右端に重ねて置く(1行ぶん節約)
         st = ttk.Style()
         st.configure("Small.TButton", padding=(8, 1))
         bt = ttk.Frame(mid)
         ttk.Button(bt, text="ページ一覧(地番・種類の修正)", style="Small.TButton",
-                   command=self.pages_dialog).pack(side="left", padx=(0, 4))
-        ttk.Button(bt, text="設定", style="Small.TButton", command=self.settings_dialog).pack(side="left")
+                   command=self.pages_dialog).pack(side="left")
         bt.place(relx=1.0, x=-2, y=0, anchor="ne")
         # --- 転記表の行
         t1 = ttk.Frame(nb)
         nb.add(t1, text="転記表の行")
-        cols = ["確度"] + COLS + ["元ファイル(頁)", "要確認の理由"]
-        self.tree = ttk.Treeview(t1, columns=cols, show="headings", height=11)
-        for c, w in zip(cols, (44, 80, 100, 120, 70, 70, 130, 100, 170, 360)):
+        cols = ["確度", "順位番号"] + COLS + ["元ファイル(頁)", "要確認の理由"]
+        lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        st.configure("Tall.Treeview", rowheight=lh * 3 + 6)
+        self.tree = ttk.Treeview(t1, columns=cols, show="headings", height=6, style="Tall.Treeview")
+        for c, w in zip(cols, (36, 56, 80, 80, 110, 64, 64, 130, 100, 110, 300)):
             self.tree.heading(c, text=c)
-            self.tree.column(c, width=w, anchor="w")
+            last = c == "要確認の理由"
+            self.tree.column(c, width=w, anchor="w", stretch=last, minwidth=w)
+        self._wrap_w = 0
+        self.tree.bind("<Configure>", lambda e: self.after(150, self._rewrap))
         for k, bg in CONF_BG.items():
             self.tree.tag_configure(k, background=bg)
         sy = ttk.Scrollbar(t1, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sy.set)
         sy.pack(side="right", fill="y")
+        self.reason_full = tk.StringVar(value="")
+        ttk.Label(t1, textvariable=self.reason_full, wraplength=900, justify="left",
+                  foreground="#7A3E00").pack(side="bottom", fill="x", padx=4, pady=2)
         self.tree.pack(fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_source())
         self.tree.bind("<Double-1>", lambda e: self.edit_row())
         self.tree.bind("<Delete>", lambda e: self.delete_rows())
         bt = ttk.Frame(t1)
         bt.pack(fill="x", pady=3, before=self.tree)
-        ttk.Button(bt, text="修正して承認(ダブルクリック)", command=self.edit_row).pack(side="left")
-        ttk.Button(bt, text="そのまま承認(→高)", command=self.approve).pack(side="left", padx=6)
+        ttk.Button(bt, text="修正する(ダブルクリック)", command=self.edit_row).pack(side="left")
         ttk.Button(bt, text="行を追加", command=lambda: self.add_row_dialog()).pack(side="left", padx=6)
         ttk.Button(bt, text="選んだ行を削除(Delete)", command=self.delete_rows).pack(side="left", padx=6)
         ttk.Button(bt, text="削除した行を見る/戻す", command=self.deleted_dialog).pack(side="left", padx=6)
@@ -474,7 +497,54 @@ class App(tk.Tk):
         self.file_new()
 
     # ---------------------------------------------------------------- 一覧
+    def _addr_edited(self):
+        if getattr(self, "_addr_job", None):
+            self.after_cancel(self._addr_job)
+        self._addr_job = self.after(600, lambda: self.pj.set_address(self.addr.get("1.0", "end").strip()))
+
+    def _show_address(self):
+        cur = self.addr.get("1.0", "end").strip()
+        if cur != self.pj.address:
+            self.addr.delete("1.0", "end")
+            self.addr.insert("1.0", self.pj.address)
+
+    def rename_parcel_dialog(self):
+        if not self.cur_parcel:
+            messagebox.showinfo("地番を修正", "左の一覧で、修正する地番を選んでください。")
+            return
+        old = self.cur_parcel
+        dlg = tk.Toplevel(self)
+        dlg.title("地番を修正")
+        ttk.Label(dlg, text=f"「{old}」の地番を、次のように直します。").grid(row=0, column=0, columnspan=2, padx=8, pady=6)
+        ttk.Label(dlg, text="正しい地番").grid(row=1, column=0, sticky="e", padx=4)
+        cb = ttk.Combobox(dlg, values=[k for k in self.pj.parcels if k != old], width=24)
+        cb.grid(row=1, column=1, padx=4, sticky="w")
+        if old != "(地番不明)":
+            cb.set(old)
+        ttk.Label(dlg, text="※ すでにある地番を入れると、その地番に統合します。\n※ 例: 123-4(半角ハイフン)。同じ地番のページも一緒に直ります。",
+                  justify="left").grid(row=2, column=0, columnspan=2, padx=8, pady=6, sticky="w")
+
+        def go():
+            new = cb.get().strip()
+            if not new:
+                messagebox.showwarning("地番を修正", "正しい地番を入れてください。")
+                return
+            if new in self.pj.parcels and new != old:
+                if not messagebox.askyesno("地番を修正", f"「{new}」はすでにあります。「{old}」の内容を統合しますか?"):
+                    return
+            dlg.destroy()
+            self.status.set("地番を直して、読み取り結果を作り直しています…")
+            self.update_idletasks()
+            self.pj.rename_parcel(old, new)
+            self.cur_parcel = new
+            self._fill_parcels()
+            self._fill_rows()
+            self._fill_spots()
+            self.status.set(f"地番を「{new}」に直しました")
+        ttk.Button(dlg, text="直す", command=go).grid(row=3, column=1, sticky="e", padx=8, pady=8)
+
     def _fill_parcels(self):
+        self._show_address()
         keep = self.cur_parcel
         self.plist.delete(0, "end")
         for k, pc in self.pj.parcels.items():
@@ -491,14 +561,40 @@ class App(tk.Tk):
             self.cur_parcel = self._keys[s[0]]
             self._fill_rows()
 
+    def _wrap(self, text: str, width_px: int, lines: int = 3) -> str:
+        """列の幅で折り返す(最大 lines 行。超えたら「…」)。"""
+        f = tkfont.nametofont("TkDefaultFont")
+        per = max(6, (width_px - 14) // max(1, f.measure("あ")))
+        out = []
+        for part in (text or "").split("\n"):
+            while part:
+                out.append(part[:per])
+                part = part[per:]
+        if len(out) > lines:
+            out = out[:lines]
+            out[-1] = out[-1][:-1] + "…"
+        return "\n".join(out)
+
+    def _rewrap(self):
+        w = int(self.tree.column("要確認の理由", "width"))
+        if abs(w - self._wrap_w) > 24:
+            sel = self.tree.selection()
+            self._fill_rows()
+            if sel and self.tree.exists(sel[0]):
+                self.tree.selection_set(sel[0])
+
     def _fill_rows(self):
         self.tree.delete(*self.tree.get_children())
+        self.reason_full.set("")
         if not self.cur_parcel or self.cur_parcel not in self.pj.parcels:
             return
+        w = int(self.tree.column("要確認の理由", "width"))
+        self._wrap_w = w
         for r in self.pj.parcels[self.cur_parcel].rows:
             if r.meta.get("skip"):
                 continue
-            vals = [r.conf, r.date] + [getattr(r, k) for k in COL_KEYS[1:]] + [self.pj.src_of(r), "；".join(r.flags)]
+            vals = [r.conf, r.meta.get("order", ""), r.date] + [getattr(r, k) for k in COL_KEYS[1:]] + [
+                self.pj.src_of(r), self._wrap("；".join(r.flags), w)]
             self.tree.insert("", "end", iid=str(r.rid), values=vals, tags=(r.conf,))
 
     def _fill_spots(self):
@@ -546,6 +642,8 @@ class App(tk.Tk):
         self.src2.configure(image=self._imgs[1])
 
     def _show_source(self):
+        r0 = self._row()
+        self.reason_full.set(("要確認の理由: " + "；".join(r0.flags)) if r0 and r0.flags else "")
         r = self._row()
         if r and r.page:
             self._show(r.page, r.box)
@@ -560,13 +658,6 @@ class App(tk.Tk):
             Viewer(self, self._cur[0], self._cur[1], self._cur[2])
 
     # ---------------------------------------------------------------- 修正・追加
-    def approve(self):
-        r = self._row()
-        if r:
-            self.pj.approve(self.cur_parcel, r.rid)
-            self._fill_rows()
-            self._fill_parcels()
-
     def delete_rows(self):
         sel = self.tree.selection()
         if not sel or not self.cur_parcel:
@@ -633,22 +724,39 @@ class App(tk.Tk):
         if th:
             th.grid(row=1, column=0, columnspan=2, padx=6, pady=3)
         ents = {}
+        ttk.Label(dlg, text="順位番号(出力には出ません)").grid(row=2, column=0, sticky="e", padx=4, pady=2)
+        eo = ttk.Entry(dlg, width=12)
+        eo.insert(0, r.meta.get("order", ""))
+        eo.grid(row=2, column=1, sticky="w", padx=4)
         for i, (c, k) in enumerate(zip(COLS, COL_KEYS)):
-            ttk.Label(dlg, text=c).grid(row=i + 2, column=0, sticky="e", padx=4, pady=2)
+            ttk.Label(dlg, text=c).grid(row=i + 3, column=0, sticky="e", padx=4, pady=2)
             e = ttk.Entry(dlg, width=56)
             e.insert(0, getattr(r, k))
-            e.grid(row=i + 2, column=1, padx=4)
+            e.grid(row=i + 3, column=1, padx=4)
             ents[k] = e
-        n = len(COLS) + 2
-        ttk.Label(dlg, text="「保存」すると確認済み(高)になり、直した読みは元ファイル・頁つきで辞書に覚えられます。\n"
-                            "分筆欄は「1，2，3へ」「1から」の形で入力します。").grid(row=n, column=0, columnspan=2, pady=4)
+        n = len(COLS) + 3
+        if r.flags:
+            ttk.Label(dlg, text="要確認の理由: " + "；".join(r.flags), wraplength=520, justify="left",
+                      foreground="#7A3E00").grid(row=n, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+            n += 1
+        ttk.Label(dlg, text="確度を選んで「保存」します(選ばなければ今のまま)。直した読みは、確度に関係なく\n"
+                            "元ファイル・頁つきで辞書に覚えられます。分筆欄は「1，2，3へ」「1から」の形で入力します。",
+                  justify="left").grid(row=n, column=0, columnspan=2, padx=6, pady=4, sticky="w")
+        bf = ttk.Frame(dlg)
+        bf.grid(row=n + 1, column=0, columnspan=2, sticky="e", pady=6, padx=6)
+        conf = tk.StringVar(value=r.conf)
+        ttk.Label(bf, text="確度:").pack(side="left", padx=(0, 4))
+        for v, bg in (("低", CONF_BG["低"]), ("中", CONF_BG["中"]), ("高", CONF_BG["高"])):
+            tk.Radiobutton(bf, text=v, value=v, variable=conf, indicatoron=False, width=4, pady=2,
+                           bg=bg, selectcolor="#6FA8DC", activebackground=bg).pack(side="left", padx=2)
 
         def save():
-            self.pj.edit(self.cur_parcel, r.rid, **{k: e.get().strip() for k, e in ents.items()})
+            self.pj.edit(self.cur_parcel, r.rid, conf=conf.get(), order=eo.get(),
+                         **{k: e.get().strip() for k, e in ents.items()})
             dlg.destroy()
             self._fill_rows()
             self._fill_parcels()
-        ttk.Button(dlg, text="保存", command=save).grid(row=n + 1, column=1, sticky="e", pady=6, padx=6)
+        ttk.Button(bf, text="保存", command=save).pack(side="left", padx=(14, 0))
 
     def add_row_dialog(self, parcel=None, pid="", box=None):
         dlg = tk.Toplevel(self)
@@ -672,12 +780,15 @@ class App(tk.Tk):
             if t:
                 t.pack()
         ents = {}
+        ttk.Label(dlg, text="順位番号(出力には出ません・空欄可)").grid(row=3, column=0, sticky="e", padx=4, pady=2)
+        eo = ttk.Entry(dlg, width=12)
+        eo.grid(row=3, column=1, sticky="w", padx=4)
         for i, (c, k) in enumerate(zip(COLS, COL_KEYS)):
-            ttk.Label(dlg, text=c).grid(row=i + 3, column=0, sticky="e", padx=4, pady=2)
+            ttk.Label(dlg, text=c).grid(row=i + 4, column=0, sticky="e", padx=4, pady=2)
             e = ttk.Entry(dlg, width=56)
-            e.grid(row=i + 3, column=1, padx=4)
+            e.grid(row=i + 4, column=1, padx=4)
             ents[k] = e
-        n = len(COLS) + 3
+        n = len(COLS) + 4
         ttk.Label(dlg, text="日付は S45.9.11 / S45. / M30 の形。分岐は「1，2，3へ」「1から」。").grid(
             row=n, column=0, columnspan=2)
 
@@ -689,7 +800,8 @@ class App(tk.Tk):
                 messagebox.showwarning("行を追加", "日付以外の欄を1つは入れてください。")
                 return
             sel = pc.get().split()[0] if pc.get() else pid
-            self.pj.add_row(cp.get().strip(), {k: e.get() for k, e in ents.items()}, sel, box if sel == pid else None)
+            self.pj.add_row(cp.get().strip(), {k: e.get() for k, e in ents.items()}, sel,
+                            box if sel == pid else None, order=eo.get())
             dlg.destroy()
             self.cur_parcel = cp.get().strip()
             self._fill_parcels()
@@ -856,7 +968,7 @@ class App(tk.Tk):
     def settings_dialog(self):
         dlg = tk.Toplevel(self)
         dlg.title("設定")
-        fields = [("所在(B1に入る文字)", "address_prefix"), ("OCRエンジンの場所", "engines_dir"),
+        fields = [("OCRエンジンの場所", "engines_dir"),
                   ("OCR用Pythonのパス(空欄なら自動)", "engine_python"), ("AI相談セット1回の最大件数", "batch_size")]
         ents = {}
         for i, (lab, k) in enumerate(fields):
@@ -865,15 +977,13 @@ class App(tk.Tk):
             e.insert(0, str(getattr(self.settings, k)))
             e.grid(row=i, column=1, padx=4)
             ents[k] = e
-        paint = tk.BooleanVar(value=self.settings.paint_cells)
-        ttk.Checkbutton(dlg, text="要確認のセルを色付けする(元の様式から変わります)", variable=paint).grid(
+        ttk.Label(dlg, text="※所在は、画面左の「所在」欄で入力します。色付けはメニュー「設定」にあります。").grid(
             row=len(fields), column=1, sticky="w")
 
         def save():
             for k, e in ents.items():
                 v = e.get().strip()
                 setattr(self.settings, k, int(v) if k == "batch_size" and v.isdigit() else v)
-            self.settings.paint_cells = paint.get()
             self.settings.save()
             dlg.destroy()
         ttk.Button(dlg, text="保存", command=save).grid(row=len(fields) + 1, column=1, sticky="e", pady=6)

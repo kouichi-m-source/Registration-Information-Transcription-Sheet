@@ -156,6 +156,8 @@ def parse_hyodai(items) -> Tuple[List[Row], List[str], str]:
             row.flags.append("転記先の列を判断できない記載")
             row.conf = "中"
         rows.append(row)
+    for i, r in enumerate(rows):               # 表題部には順位番号がない。上から1,2,3として内部で持つ(出力には出ない)
+        r.meta["order"] = str(i + 1)
     return rows, skipped, address
 
 

@@ -2,6 +2,8 @@
 """作業の全体(取り込み→OCR→仕分け→解析→整合性→出力)と、作業状態の保存。"""
 import json
 import os
+import re
+import unicodedata
 import shutil
 import zipfile
 from dataclasses import asdict
@@ -41,6 +43,8 @@ class Project:
         self.notes: List[str] = []
         self.deleted: List[dict] = []          # 削除した行 [{"parcel":, "row":Row}]
         self.dic = Dictionary()
+        self.address: str = ""                 # 所在(転記表B1に、地番の前に付く)
+        self.address_manual = False            # 人が入力・修正したか(Trueなら自動入力で上書きしない)
         self.dirty = False                     # 最後にファイルへ保存してから変更があるか
         self.file: Optional[Path] = None       # いま開いている保存ファイル
 
@@ -51,7 +55,8 @@ class Project:
         d = {"pages": [asdict(p) for p in self.pages],
              "parcels": {k: asdict(v) for k, v in self.parcels.items()},
              "spots": [asdict(s) for s in self.spots], "notes": self.notes,
-             "deleted": [{"parcel": d["parcel"], "row": asdict(d["row"])} for d in self.deleted]}
+             "deleted": [{"parcel": d["parcel"], "row": asdict(d["row"])} for d in self.deleted],
+             "address": self.address, "address_manual": self.address_manual}
         (self.work / "project.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
     def load(self) -> bool:
@@ -74,6 +79,8 @@ class Project:
             self.parcels[k] = Parcel(**v)
         self.spots = [aiset.Spot(**s) for s in d["spots"]]
         self.notes = d.get("notes", [])
+        self.address = d.get("address", "")
+        self.address_manual = bool(d.get("address_manual", False))
         n = 0
         for pc in self.parcels.values():
             for r in pc.rows:
@@ -117,6 +124,7 @@ class Project:
     def discard_work(self):
         """編集中のデータを捨てて空にする(辞書には触れない)。"""
         self.pages, self.parcels, self.spots, self.notes, self.deleted = [], {}, [], [], []
+        self.address, self.address_manual = "", False
         for sub in ("pages", "cache"):
             shutil.rmtree(self.work / sub, ignore_errors=True)
         try:
@@ -183,6 +191,7 @@ class Project:
     def clear(self):
         """読み込み済みのデータをすべて消す(新規にやり直す)。"""
         self.pages, self.parcels, self.spots, self.notes, self.deleted = [], {}, [], [], []
+        self.address, self.address_manual = "", False
         shutil.rmtree(self.work / "pages", ignore_errors=True)
         shutil.rmtree(self.work / "cache", ignore_errors=True)
         self.save()
@@ -246,10 +255,12 @@ class Project:
     def _key(r: Row):
         return (r.page, tuple(int(v) for v in r.box)) if r.page and r.box else None
 
-    def analyze(self, progress: Optional[Progress] = None):
+    def analyze(self, progress: Optional[Progress] = None, rename: Optional[Dict[str, str]] = None):
         pr = progress or (lambda *a: None)
-        keep = {num: [r for r in pc.rows if r.approved or r.meta.get("manual") or r.meta.get("keep")]
-                for num, pc in self.parcels.items()}
+        keep: Dict[str, List[Row]] = {}
+        for num, pc in self.parcels.items():
+            kept = [r for r in pc.rows if r.approved or r.meta.get("manual") or r.meta.get("keep")]
+            keep.setdefault((rename or {}).get(num, num), []).extend(kept)
         self.parcels = {}
         groups: Dict[str, List[Page]] = {}
         gen_groups: Dict[str, List[Page]] = {}
@@ -281,7 +292,61 @@ class Project:
         pr("整合性", 0, 1, "整合性を確認中")
         self.notes = self._finalize()
         self.find_spots()
+        self.auto_address()
         self.save()
+
+    # ------------------------------------------------ 所在・地番の修正
+    @staticmethod
+    def _address_from_text(t: str) -> str:
+        """証明書の見出し行(例「○○県○○市○○区○○町1丁目123-4全部事項証明書」)から、地番を除いた所在を作る。"""
+        t = unicodedata.normalize("NFKC", t or "")
+        t = re.sub(r"全部事項証明書|\(土地\)|\s+", "", t)
+        t = re.sub(r"\d+(?:-\d+){0,2}$", "", t)           # 末尾の地番を除く
+        t = re.sub(r"\d+番\d*$", "", t)
+        return t if re.search(r"[都道府県].*[市区町村郡]|[市区町村郡]", t) else ""
+
+    def auto_address(self):
+        """読み取れた所在を入れる(人が入力・修正したあとは触らない)。"""
+        if self.address_manual:
+            return
+        cand: List[str] = []
+        for p in self.pages:
+            if p.doc_type != DOC_GENBO or p.excluded:
+                continue
+            for l in p.lines:
+                if l.y0 < 300 and re.search(r"[都道府県]", l.text) and re.search(r"[市区町村郡]", l.text):
+                    a = self._address_from_text(l.text)
+                    if a:
+                        cand.append(a)
+                    break
+        if not cand:
+            cand = [pc.address for pc in self.parcels.values() if pc.address]
+        if cand:
+            self.address = max(set(cand), key=cand.count)
+
+    def set_address(self, text: str):
+        text = (text or "").strip()
+        if text == self.address and self.address_manual:
+            return
+        self.address = text
+        self.address_manual = bool(text)
+        if not text:
+            self.auto_address()
+        self.save()
+
+    def rename_parcel(self, old: str, new: str):
+        """地番グループの地番を直す(地番不明の修正にも使う)。同じ地番がすでにあれば統合する。"""
+        new = (new or "").strip()
+        new_key = new or UNKNOWN
+        if new_key == old:
+            return
+        for p in self.pages:
+            if (p.parcel or UNKNOWN) == old:
+                p.parcel, p.parcel_guess = ("" if new_key == UNKNOWN else new_key), False
+        for d in self.deleted:
+            if d["parcel"] == old:
+                d["parcel"] = new_key
+        self.analyze(rename={old: new_key})
 
     def set_page(self, pid: str, parcel: str = None, doc_type: str = None, excluded: bool = None):
         """人がページの地番・種類・除外を指定し、解析をやり直す(承認済みの行は維持しない点に注意)。"""
@@ -413,13 +478,6 @@ class Project:
         return log
 
     # ------------------------------------------------ 人による確認
-    def approve(self, parcel: str, rid: int):
-        for r in self.parcels[parcel].rows:
-            if r.rid == rid:
-                r.approved = True
-                r.conf = "高"
-        self.save()
-
     @staticmethod
     def _split_meta(r: Row, text: str, parcel: str):
         text = (text or "").strip()
@@ -431,8 +489,9 @@ class Project:
         elif ps:
             r.meta["split_targets"] = [p for p in ps if p != parcel]
 
-    def edit(self, parcel: str, rid: int, **vals):
-        """人が値を直した。直した内容は辞書に覚えさせ(元ファイル・頁も記録)、確度は「高」(承認)になる。"""
+    def edit(self, parcel: str, rid: int, conf: Optional[str] = None, order: Optional[str] = None, **vals):
+        """人が値を直した。直した読みは辞書に覚えさせる(元ファイル・頁も記録)。
+        確度は conf で指定した値になる(指定がなければ今のまま)。順位番号(内部用・出力には出ない)も直せる。"""
         for r in self.parcels[parcel].rows:
             if r.rid != rid:
                 continue
@@ -444,7 +503,13 @@ class Project:
                     if kind:
                         self.dic.learn(kind, old, v, src)
                     setattr(r, k, v)
-            r.approved, r.conf = True, "高"
+            if order is not None:
+                r.meta["order"] = order.strip()
+                r.meta["order_fixed"] = bool(order.strip())
+                r.flags = [f for f in r.flags if not f.startswith("順位番号を読み取れない")]
+            if conf in ("低", "中", "高"):
+                r.conf = conf
+            r.approved = (r.conf == "高")
             r.meta["keep"] = True
             if "split" in vals:
                 self._split_meta(r, vals["split"], parcel)
@@ -452,12 +517,12 @@ class Project:
         self.dic.save()
         self.save()
 
-    def add_row(self, parcel: str, vals: dict, pid: str = "", box=None) -> Row:
+    def add_row(self, parcel: str, vals: dict, pid: str = "", box=None, order: str = "") -> Row:
         """手で行を追加する。確度は「高」(人が入れたもの)、辞書にも覚える。"""
         parcel = parcel.strip() or UNKNOWN
         pc = self.parcels.setdefault(parcel, Parcel(number=parcel))
         r = Row(page=pid, box=tuple(box) if box else None, conf="高", approved=True, source="手入力",
-                meta={"manual": True, "keep": True})
+                meta={"manual": True, "keep": True, "order": (order or "").strip()})
         for k, v in vals.items():
             v = (v or "").strip()
             if v:
@@ -483,4 +548,7 @@ class Project:
         for pc in self.parcels.values():
             for r in pc.rows:
                 r.meta["srcfile"] = self.src_of(r)
-        return export(self.parcels, out_path, self.settings, base_xlsx, self.notes)
+        import copy
+        st = copy.copy(self.settings)
+        st.address_prefix = self.address
+        return export(self.parcels, out_path, st, base_xlsx, self.notes)
