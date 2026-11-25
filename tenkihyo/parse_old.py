@@ -5,6 +5,7 @@ import re
 from typing import List
 
 from .consistency import SEP
+from . import layout
 from .dictionary import CHIMOKU
 from .model import DOC_DAICHO, Line, Page, Parcel, Row
 from .textutil import clean_name, find_parcels, to_new_chars
@@ -124,6 +125,52 @@ def _pick_dates(blines: List[Line], prefer: str):
     return chosen[0], ("；".join(dict.fromkeys(others)))
 
 
+SEC_HYO, SEC_KOU, SEC_OTSU = "表題部", "甲区", "乙区"
+
+
+def _half_section(lines: List[Line], hx: tuple, y_top: int, y_lim: int, fallback: str) -> str:
+    """見開きの片側の見出しから、表題部/甲区/乙区を判定する。「部題表」(右から読む)・「甲」「乙」が目印。"""
+    head = [norm(l.text) for l in lines if hx[0] <= (l.x0 + l.x1) / 2 <= hx[1] and y_top - 5 <= l.y0 <= y_lim]
+    j = "".join(head)
+    if re.search(r"部題表|表題部|題表|部題", j):
+        return SEC_HYO
+    if any(t.strip("()（） ") in ("甲", "甲区", "甲部") for t in head):
+        return SEC_KOU
+    if any(t.strip("()（） ") in ("乙", "乙区", "乙部") for t in head):
+        return SEC_OTSU
+    return fallback
+
+
+def page_cells(pg: Page, lines: List[Line]):
+    """旧登記簿・台帳のマス一覧 [(box, 区分, 読む順の番号, 領域)]。見つからなければ空(従来の帯に戻る)。
+    区分: 表題部/甲区/乙区/""(不明)。領域: 台帳の「地目地積」「所有権」など。"""
+    geo = layout._analyze(pg.image)
+    if not geo.ok:
+        return []
+    halves = layout.half_ranges(pg.image, geo)
+    inv = 1.0 / geo.sc
+    y_top = int(geo.top * inv)
+    y_lim = int((geo.top + 0.2 * (geo.bot - geo.top)) * inv)
+    fb = pg.section if pg.section in (SEC_HYO, SEC_KOU, SEC_OTSU) else ""
+    secs = [_half_section(lines, hx, y_top, y_lim, fb if len(halves) == 1 else "") for hx in halves]
+    single = {i for i, sct in enumerate(secs) if sct == SEC_HYO}
+    cells = layout.find_cells(pg.image, single_tier=single, geo=geo)
+    out = []
+    n_by = {}
+    dai = pg.doc_type == DOC_DAICHO
+    for c in cells:
+        sct = secs[c.half] if c.half < len(secs) else ""
+        x0, y0, x1, y1 = c.box
+        parts = [(c.box, "")]
+        if dai and (y1 - y0) > 200:         # 台帳の縦長の列: 上が地目・地積、下が所有権(全体の約6割の位置で分ける)
+            ym = int(y0 + 0.58 * (y1 - y0))
+            parts = [((x0, y0, x1, ym), "地目地積"), ((x0, ym, x1, y1), "所有権")]
+        for box, reg in parts:
+            n_by[sct] = n_by.get(sct, 0) + 1
+            out.append((box, sct, n_by[sct], reg, c.ink))
+    return out
+
+
 def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
     """旧登記簿・土地台帳。罫線で囲まれた1記載につき1行(複数の日付があっても1行)。"""
     rows: List[Row] = []
@@ -134,15 +181,32 @@ def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
         if not lines:
             continue
         is_dai = pg.doc_type == DOC_DAICHO
-        for (y0, y1) in _bands(pg, lines):
-            bl = [l for l in lines if y0 <= (l.y0 + l.y1) / 2 < y1]
-            if not bl:
-                continue
+        cells = []
+        try:
+            cells = page_cells(pg, lines)
+        except Exception:
+            cells = []
+        units = []          # (行の集まり, 範囲, 区分, 順位, 領域)
+        seq = {}
+        for box, sct, n, reg, ink in cells:
+            bl = [l for l in lines if box[0] <= (l.x0 + l.x1) / 2 < box[2] and box[1] <= (l.y0 + l.y1) / 2 < box[3]]
+            if bl:
+                seq[sct] = seq.get(sct, 0) + 1               # 文字のあるマスだけ数える(読む順)
+                units.append((bl, tuple(box), sct, seq[sct], reg))
+        if len(units) < 3:                      # マスが見つからない・少なすぎる: 従来どおり横罫線の帯で区切る
+            units = []
+            for (y0, y1) in _bands(pg, lines):
+                bl = [l for l in lines if y0 <= (l.y0 + l.y1) / 2 < y1]
+                if bl:
+                    box = (min(l.x0 for l in bl) - 60, max(y0, min(l.y0 for l in bl) - 30),
+                           max(l.x1 for l in bl) + 60, min(y1 if y1 < 10 ** 6 else 10 ** 9, max(l.y1 for l in bl) + 30))
+                    units.append((bl, box, "", 0, ""))
+        for bl, box, sct, order_no, reg in units:
             t = to_new_chars("".join(norm(l.text) for l in bl))
-            box = (min(l.x0 for l in bl) - 60, max(y0, min(l.y0 for l in bl) - 30),
-                   max(l.x1 for l in bl) + 60, min(y1 if y1 < 10 ** 6 else 10 ** 9, max(l.y1 for l in bl) + 30))
             r = None
             prefer = "genin"
+            if sct == SEC_OTSU:
+                continue                        # 乙区は転記しない
             if "法務省令" in t and "移記" in t:        # 様式変更に伴う移記の記載は転記しない
                 continue
             if "分筆" in t:
@@ -166,7 +230,7 @@ def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
                 r = Row(chimoku=re.findall(CH_RE, t.split("地目")[-1] or t)[-1:] and
                         re.findall(CH_RE, t.split("地目")[-1])[-1] if re.findall(CH_RE, t.split("地目")[-1])
                         else re.findall(CH_RE, t)[-1], conf="低")
-            elif re.search(r"所有権(移転|保存)|所有者|買収|売買|相続", t) and not is_dai:
+            elif re.search(r"所有権(移転|保存)|所有者|買収|売買|相続", t) and (not is_dai or sct == SEC_KOU or reg == "所有権"):
                 prefer = "uketsuke"
                 nm = ""
                 for rx in (STRICT_CO, CO_RE):          # まず会社名・団体名らしい行、なければ広く
@@ -179,9 +243,10 @@ def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
                 r = Row(owner=nm, conf="低")
                 if not nm:
                     r.flags.append("所有者名を読み取れない(手書きの可能性)")
-            elif is_dai and CO_RE.search(t) and len(t) >= 5 and re.search(r"株式会社|組合|市|県", t):
+            elif is_dai and (sct == SEC_KOU or reg in ("所有権", "")) and any(STRICT_CO.search(norm(l.text)) for l in bl):
                 prefer = "uketsuke"
-                r = Row(owner=clean_name(t[:40]), conf="低", note="台帳の所有者欄の候補")
+                nm = next(clean_name(norm(l.text))[:30] for l in bl if STRICT_CO.search(norm(l.text)))
+                r = Row(owner=nm, conf="低", note="台帳の所有者欄の候補")
             if r is None:
                 continue
             r.date, others = _pick_dates(bl, prefer)
@@ -192,8 +257,12 @@ def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
             r.source = f"{pg.doc_type} {pg.pid}"
             r.page = pg.pid
             r.box = tuple(int(v) for v in box)
+            if order_no:
+                r.meta["order"] = str(order_no)         # 読む順(右上→左下)の通し番号。順位番号の代わりに内部で持つ
             r.flags.append("旧登記簿/台帳の自動読取(罫線で囲まれた1記載=1行)。画像と照合")
-            if pg.parcel_guess:
+            if pg.note.startswith("地番の候補が複数"):
+                r.flags.append(pg.note)
+            elif pg.parcel_guess:
                 r.flags.append("地番がページから読めず、前のページから推測")
             if min(l.conf for l in bl) < 0.5:
                 r.flags.append("OCR信頼度が低い行を含む")
@@ -214,6 +283,26 @@ def doubt_spots(pages: List[Page]):
             continue
         lines = [l for l in (pg.lines + pg.lines_koten)]
         good = [l for l in lines if l.conf >= 0.6]
+        cells = []
+        try:
+            cells = [c for c in page_cells(pg, _merge_lines(pg)) if c[1] != SEC_OTSU]
+        except Exception:
+            cells = []
+        if (pg.doc_type == DOC_DAICHO or len(good) < 8) and len(cells) >= 3:
+            # マスごとに切り出す(手書きなどで機械が読めないマスだけ。文字の量=黒い部分の割合が少ないマスは除く)
+            cnt = 0
+            for box, sct, n, reg, ink in cells:
+                if ink < 0.04 or cnt >= 60:
+                    continue
+                txt = "".join(norm(l.text) for l in lines if l.conf >= 0.6 and
+                              box[0] <= (l.x0 + l.x1) / 2 < box[2] and box[1] <= (l.y0 + l.y1) / 2 < box[3])
+                if len(txt) >= 12:
+                    continue
+                cnt += 1
+                out.append((pg, tuple(box), "マスごとの切り出し(手書き・崩し字で機械が読めない)"
+                            + (f"：{reg}" if reg else "") + (f"({sct})" if sct else "")))
+            if cnt:
+                continue
         if pg.doc_type == DOC_DAICHO or len(good) < 8:
             out.append((pg, None, "ページ全体(手書き・崩し字で機械が読めない)"))
             continue
