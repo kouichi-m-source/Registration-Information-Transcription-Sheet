@@ -11,7 +11,7 @@ from .textutil import clean_name, find_parcels, to_new_chars
 from .wareki import find_dates, norm
 
 CH_RE = "|".join(sorted(CHIMOKU, key=len, reverse=True))
-STRICT_CO = re.compile(r"(株式会社|有限会社|合名会社|合資会社|組合|銀行|公社|公団|協会|法人|製糖|商事)")
+STRICT_CO = re.compile(r"(株式会社|有限会社|合名会社|合資会社|組合|銀行|公社|公団|協会|法人|商事|工業|産業|興業|運輸|建設|鉱業)")
 CO_RE = re.compile(r"(会社|組合|銀行|公社|公団|協会|市|県|府|省|庁|株式|有限)")
 
 

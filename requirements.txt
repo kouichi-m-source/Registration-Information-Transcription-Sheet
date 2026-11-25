@@ -16,3 +16,4 @@ reportlab
 pypdf
 matplotlib
 yaspin
+markdown-it-py

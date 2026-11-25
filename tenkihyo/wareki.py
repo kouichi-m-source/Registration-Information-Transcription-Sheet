@@ -63,7 +63,7 @@ def kan2int(s: str):
 
 
 def kan_text_to_arabic(s: str) -> str:
-    """文中の漢数字連続を算用数字にする(地番の「参八六八番弐」→「3868番2」など)。"""
+    """文中の漢数字連続を算用数字にする(地番の「百二十三番弐」→「123番2」など)。"""
     s = unicodedata.normalize("NFKC", s or "")
     return re.sub(_NUM, lambda m: str(kan2int(m.group(0)) if kan2int(m.group(0)) is not None else m.group(0)), s)
 

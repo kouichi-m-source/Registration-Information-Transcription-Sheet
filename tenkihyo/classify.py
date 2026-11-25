@@ -23,7 +23,7 @@ def classify_page(page: Page) -> None:
     if sum(k in t for k in KW_GENBO) >= 2 and ("全部事項証明書" in t or "不動産番号" in t):
         page.doc_type = DOC_GENBO
     elif sum(k in t for k in KW_DAICHO) >= 3 or "土地台帳" in t or "土地臺帳" in t or (
-            t.startswith("所在") and "門司" not in t[:2] and len(t) < 40 and "全部事項" not in t):
+            t.startswith("所在") and len(t) < 40 and "全部事項" not in t):
         page.doc_type = DOC_DAICHO
     elif sum(k in t for k in KW_KYUU) >= 2:
         page.doc_type = DOC_KYUU

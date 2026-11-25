@@ -170,7 +170,7 @@ def _targets(body: str):
 def _fill_split(row: Row, body: str):
     row.meta["kind"] = "split"
     if re.search(r"から分筆|より分筆|を分筆|分筆した|分筆により", body) and not re.search(r"に分筆", body):
-        # 「3868番2から分筆」=この地番は分かれてできた側
+        # 「123番2から分筆」=この地番は分かれてできた側
         ps = _targets(body.split("分筆")[0])
         row.meta["split_from"] = ps[0] if ps else ""
         row.split = (ps[0] + "から") if ps else "から"
@@ -200,6 +200,19 @@ _NAME_SKIP = re.compile(r"^(原因|順位\d+番の登記を移記|余白|昭和|
                         r"商号法人識別事項|受付|第\d+号)")
 
 
+_LOOSE_NO = re.compile(r"^[\d\-ー一ｰ–—‐.,。、'’`|丨]{1,3}$")
+
+
+def _fix_kabu(name: str, row: Row) -> str:
+    """「株会社」のように「式」が落ちた読みを補正する(補正したら確認を促す)。"""
+    if re.search(r"(?<!式)株会社", name):
+        row.flags.append("「株式会社」の「式」が欠けていたため補正。資料で確認")
+        if row.conf == "高":
+            row.conf = "中"
+        return re.sub(r"(?<!式)株会社", "株式会社", name)
+    return name
+
+
 def parse_koku(items) -> Tuple[List[Row], List[str]]:
     if not items:
         return [], []
@@ -213,8 +226,12 @@ def parse_koku(items) -> Tuple[List[Row], List[str]]:
         t = norm(l.text)
         if l.x0 < bx[0] and (re.match(r"^\d{1,2}$", t) or re.match(r"^付記\d+号$", t)):
             starts.append((p, l))
+        elif l.x0 < bx[0] and _LOOSE_NO.match(t) and "/" not in t:
+            starts.append((p, l))          # 順位番号が「-」「9.」のように崩れて読まれた行(あとで中身を確かめる)
     rows, skipped = [], []
+    prev_no = None
     for i, (p, s) in enumerate(starts):
+        strict = bool(re.match(r"^\d{1,2}$", norm(s.text)) or re.match(r"^付記\d+号$", norm(s.text)))
         y0 = s.y0 - 8
         nxt = None
         for p2, s2 in starts[i + 1:]:
@@ -228,6 +245,8 @@ def parse_koku(items) -> Tuple[List[Row], List[str]]:
         uketsuke = [l for l in sorted(blk, key=lambda l: l.y0) if bx[1] <= l.x0 < bx[2]]
         owner_col = sorted([l for l in blk if l.x0 >= bx[2]], key=lambda l: l.y0)
         dates = find_dates("".join(norm(l.text) for l in uketsuke))
+        if not strict and not (purpose or dates or owner_col):
+            continue                        # 中身のない雑音(順位番号らしき点・線)
         row = Row(source=f"現行 {p.pid}", page=p.pid, conf="高",
                   box=(s.x0, s.y0, max(l.x1 for l in blk + [s]), max(l.y1 for l in blk + [s])))
         row.date = dates[0][0] if dates else ""
@@ -242,7 +261,20 @@ def parse_koku(items) -> Tuple[List[Row], List[str]]:
         if not row.date:
             row.flags.append("受付年月日を読み取れない")
             row.conf = "低"
-        row.meta["order"] = norm(s.text)
+        if strict:
+            row.meta["order"] = norm(s.text)
+            m = re.match(r"^\d{1,2}$", norm(s.text))
+            prev_no = int(norm(s.text)) if m else prev_no
+        else:
+            guess = str(prev_no + 1) if prev_no is not None else ""
+            row.meta["order"] = guess
+            prev_no = int(guess) if guess else prev_no
+            row.flags.append(f"順位番号を読み取れない(「{norm(s.text)}」)。推定: {guess or '不明'}番")
+            row.conf = "低"
+        full = [l for l in uketsuke if re.match(r"^(昭和|平成|令和)\d+年\d+月\d+日", norm(l.text))]
+        if len(full) > 1:
+            row.flags.append("受付年月日が複数あります。別の記載が混ざっている可能性")
+            row.conf = "低"
         row.meta["purpose"] = purpose
         otext = [norm(l.text) for l in owner_col]
         cause = next((t for t in otext if t.startswith("原因")), "")
@@ -279,7 +311,7 @@ def _owner_name(owner_col: List[Line]) -> str:
 def _fill_koku(row: Row, purpose: str, owner_col: List[Line], otext: List[str]):
     p = purpose
     if re.search(r"所有権(移転|保存)|所有権の登記|相続|売買|交換", p) and "抹消" not in p and "仮" not in p:
-        name = _owner_name(owner_col)
+        name = _fix_kabu(_owner_name(owner_col), row)
         row.owner = name
         if not name:
             row.flags.append("所有者名を読み取れない")
@@ -288,7 +320,7 @@ def _fill_koku(row: Row, purpose: str, owner_col: List[Line], otext: List[str]):
     if re.search(r"名義人(表示|名称|住所|氏名)変更|表示変更|名称変更|住所変更", p):
         tail = next((t for t in otext if t.startswith("商号法人識別事項") or t.startswith("名称") or t.startswith("氏名")), "")
         name = re.sub(r"^(商号法人識別事項|名称|氏名)", "", tail)
-        row.hyoji = clean_name(name) or _owner_name(owner_col)
+        row.hyoji = _fix_kabu(clean_name(name) or _owner_name(owner_col), row)
         if not row.hyoji:
             row.hyoji = p
             row.flags.append("変更後の名称を読み取れない")

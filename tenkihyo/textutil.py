@@ -37,7 +37,7 @@ def parcel_str(a, b=None, c=None, mata=False) -> str:
 
 
 def find_parcels(text: str):
-    """文中の地番を探す。「3868番7」「3868-7」「又3890-3」「参八六八番弐」。[(地番, span)]"""
+    """文中の地番を探す。「123番7」「123-7」「又456-3」「百二十三番弐」。[(地番, span)]"""
     t = kan_text_to_arabic(norm_hyphen(norm(text)))
     out = []
     for m in re.finditer(r"(又)?(\d{1,4})(?:番(\d{1,3})?|-(\d{1,3}))?(?:-(\d{1,3}))?", t):
@@ -56,7 +56,7 @@ def find_parcels(text: str):
 
 
 def norm_parcel(text: str) -> str:
-    """地番1つを「3868-2」の形にする。見つからなければ空。"""
+    """地番1つを「123-2」の形にする。見つからなければ空。"""
     r = find_parcels(text)
     return r[0][0] if r else ""
 

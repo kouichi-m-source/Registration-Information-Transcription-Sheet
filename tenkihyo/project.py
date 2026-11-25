@@ -236,7 +236,7 @@ class Project:
 
     # ------------------------------------------------ 出典
     def src_of(self, r: Row) -> str:
-        """行の元ファイルと頁。例: 3859-7.pdf 3頁"""
+        """行の元ファイルと頁。例: sample.pdf 3頁"""
         for p in self.pages:
             if p.pid == r.page:
                 return f"{Path(p.file).name} {p.index}頁"

@@ -14,7 +14,7 @@ DATA_DIR = APP_DIR / "data"
 class Settings:
     engines_dir: str = str(APP_DIR / "engines")      # ndlocr-lite / ndlkotenocr-lite を置く場所
     engine_python: str = ""                           # OCR用Python(空なら今のPython)
-    address_prefix: str = "北九州市門司区大里本町一丁目"  # 転記表B1に入れる所在
+    address_prefix: str = ""                          # 転記表B1に入れる所在(地番の前に付く。設定で入力)
     split_sep: str = "，"                             # 分筆・合筆の地番の区切り
     paint_cells: bool = False                         # 要確認セルを色付けするか(確度列は常に色付け)
     batch_size: int = 10                              # AI相談セット1回の件数

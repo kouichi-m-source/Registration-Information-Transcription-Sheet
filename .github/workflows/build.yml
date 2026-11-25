@@ -24,11 +24,12 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
+      # エンジンは動作確認した版に固定(ビルドのたびに中身が変わらないように)。更新するときは比較してから番号を変える。
       - name: Get OCR engines (NDL, CC BY 4.0)
         shell: pwsh
         run: |
-          git clone --depth 1 https://github.com/ndl-lab/ndlocr-lite.git engines/ndlocr-lite
-          git clone --depth 1 https://github.com/ndl-lab/ndlkotenocr-lite.git engines/ndlkotenocr-lite
+          git clone --depth 1 --branch 2.0.0 https://github.com/ndl-lab/ndlocr-lite.git engines/ndlocr-lite
+          git clone --depth 1 --branch 1.4.3 https://github.com/ndl-lab/ndlkotenocr-lite.git engines/ndlkotenocr-lite
 
       - name: Smoke test (OCR engine)
         shell: pwsh
@@ -36,7 +37,7 @@ jobs:
           python -c "import tkinter, PIL, pypdfium2, openpyxl, cv2, onnxruntime, yaml, lxml; print('imports ok')"
           python -c "import sys; sys.path.insert(0,'.'); import tenkihyo.project; print('app ok')"
           New-Item -ItemType Directory -Force smoke_in, smoke_out | Out-Null
-          python -c "from PIL import Image, ImageDraw; im=Image.new('RGB',(900,300),'white'); d=ImageDraw.Draw(im); d.text((20,20),'3859-7 test',fill='black'); im.save('smoke_in/a.png')"
+          python -c "from PIL import Image, ImageDraw; im=Image.new('RGB',(900,300),'white'); d=ImageDraw.Draw(im); d.text((20,20),'123-4 test',fill='black'); im.save('smoke_in/a.png')"
           Push-Location engines/ndlocr-lite/src
           python ocr.py --sourcedir ../../../smoke_in --output ../../../smoke_out
           Pop-Location
