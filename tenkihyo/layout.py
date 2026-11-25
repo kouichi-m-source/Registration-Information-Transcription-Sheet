@@ -115,6 +115,11 @@ def find_cells(image_path: str, single_tier=(), geo: Optional[_Geo] = None) -> L
         ys = _merge([s[1] + s[3] / 2 for s in hs], 10)
         if len(ys) < 2:
             ys = [min(s[1] for s in vs), max(s[1] + s[3] for s in vs)]
+        else:
+            # 一番下の段の下の罫線が短く検出されないことがある: 縦罫線の端まで段を延ばす
+            vb = max(s[1] + s[3] for s in vs)
+            if vb - ys[-1] >= 0.1 * He:
+                ys.append(vb)
         tiers = [(ys[i], ys[i + 1]) for i in range(len(ys) - 1) if ys[i + 1] - ys[i] >= 0.1 * He]
         if not tiers:
             continue

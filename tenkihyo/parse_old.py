@@ -230,7 +230,9 @@ def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
                 r = Row(chimoku=re.findall(CH_RE, t.split("地目")[-1] or t)[-1:] and
                         re.findall(CH_RE, t.split("地目")[-1])[-1] if re.findall(CH_RE, t.split("地目")[-1])
                         else re.findall(CH_RE, t)[-1], conf="低")
-            elif re.search(r"所有権(移転|保存)|所有者|買収|売買|相続", t) and (not is_dai or sct == SEC_KOU or reg == "所有権"):
+            elif (re.search(r"所有権(移転|保存)|所有者|買収|売買|相続", t)
+                  or (sct == SEC_KOU and any(STRICT_CO.search(norm(l.text)) for l in bl))) \
+                    and (not is_dai or sct == SEC_KOU or reg == "所有権"):
                 prefer = "uketsuke"
                 nm = ""
                 for rx in (STRICT_CO, CO_RE):          # まず会社名・団体名らしい行、なければ広く

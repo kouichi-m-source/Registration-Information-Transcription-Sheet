@@ -315,14 +315,33 @@ class App(tk.Tk):
         t = scrolledtext.ScrolledText(right, wrap="word", font=("", 11), padx=10, pady=8, spacing1=2)
         t.pack(fill="both", expand=True)
 
+        imgs = []
+
         def show(_=None):
+            import re as _re
             s = lb.curselection()
             i = s[0] if s else 0
             t.configure(state="normal")
             t.delete("1.0", "end")
-            t.insert("1.0", TOPICS[i][0] + "\n\n" + TOPICS[i][1])
+            imgs.clear()
+            t.insert("1.0", TOPICS[i][0] + "\n\n")
             t.tag_add("h", "1.0", "1.end")
             t.tag_configure("h", font=("", 14, "bold"), foreground="#1F3A5F")
+            width = max(500, min(960, t.winfo_width() - 50))
+            for part in _re.split(r"\{\{img:([^}]+)\}\}", TOPICS[i][1]):
+                if part.endswith(".png") and _re.fullmatch(r"[\w\-]+\.png", part):
+                    try:
+                        im = Image.open(APP / "assets" / "help" / part).convert("RGB")
+                        if im.size[0] > width:
+                            im = im.resize((width, int(im.size[1] * width / im.size[0])), Image.LANCZOS)
+                        ph = ImageTk.PhotoImage(im)
+                        imgs.append(ph)
+                        t.image_create("end", image=ph, padx=4, pady=6)
+                        t.insert("end", "\n")
+                    except Exception:
+                        t.insert("end", "(図を表示できませんでした)\n")
+                else:
+                    t.insert("end", part.strip("\n") + "\n" if part.strip() else "")
             t.configure(state="disabled")
         lb.bind("<<ListboxSelect>>", show)
         lb.selection_set(0)
@@ -388,7 +407,7 @@ class App(tk.Tk):
         lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
         st.configure("Tall.Treeview", rowheight=lh * 3 + 6)
         self.tree = ttk.Treeview(t1, columns=cols, show="headings", height=6, style="Tall.Treeview")
-        for c, w in zip(cols, (36, 56, 80, 80, 110, 64, 64, 130, 100, 110, 300)):
+        for c, w in zip(cols, (36, 56, 80, 80, 110, 64, 64, 130, 100, 150, 300)):
             self.tree.heading(c, text=c)
             last = c == "要確認の理由"
             self.tree.column(c, width=w, anchor="w", stretch=last, minwidth=w)
