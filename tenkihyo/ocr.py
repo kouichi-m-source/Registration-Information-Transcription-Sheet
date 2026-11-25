@@ -3,6 +3,7 @@
 2つはモジュール名が重なるため、同じプロセスには読み込まず、それぞれのocr.pyを実行する。"""
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,16 @@ def _sha(path: Path) -> str:
     return h.hexdigest()
 
 
+_YOHAKU = re.compile(r"^[\[\(]?(全自|全白|余自|金白|余日)[\]\)]?$")
+
+
+def fix_text(t: str) -> str:
+    """エンジンの版による定型の読み違いをそろえる(余白が「全自」になる、見出しに「・」が入る等)。"""
+    if _YOHAKU.match(t.strip()):
+        return "余白"
+    return t.replace("受付年月日・受付番号", "受付年月日受付番号")
+
+
 def parse_json(path: Path) -> List[Line]:
     d = json.loads(Path(path).read_text(encoding="utf-8"))
     out: List[Line] = []
@@ -42,7 +53,7 @@ def parse_json(path: Path) -> List[Line]:
             continue
         xs = [p[0] for p in b]
         ys = [p[1] for p in b]
-        out.append(Line(text=c.get("text", ""), conf=float(c.get("confidence", 0) or 0),
+        out.append(Line(text=fix_text(c.get("text", "")), conf=float(c.get("confidence", 0) or 0),
                         x0=min(xs), y0=min(ys), x1=max(xs), y1=max(ys),
                         vertical=str(c.get("isVertical", "false")).lower() == "true"))
     return out
