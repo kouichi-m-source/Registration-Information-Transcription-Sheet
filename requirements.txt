@@ -16,7 +16,7 @@ dill==0.4.1
 ordered-set==4.1.0
 pyparsing==3.3.3
 reportlab==5.1.2
-pypdf==7.1.1
+pypdf==7.2.0
 matplotlib==3.11.2
 yaspin==3.5.1
 markdown-it-py==4.3.0
