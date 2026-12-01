@@ -333,6 +333,50 @@ def _fill_koku(row: Row, purpose: str, owner_col: List[Line], otext: List[str]):
     row.note = p + (" / " + "".join(otext)[:60] if otext else "")
 
 
+def snap_boxes(rows: List[Row], pages: List[Page]) -> None:
+    """行の範囲(画像の枠)を、表の横罫線にそろえる。表題部は罫線で区切られた1行、権利部は罫線で区切られた
+    1まとまり(付記登記は元の登記と同じまとまり)。文字の位置だけで決めると、見出しや欄外まで含んでしまうため。"""
+    from . import layout
+    by_page = {p.pid: p for p in pages}
+    rules = {}
+    for pid, pg in by_page.items():
+        try:
+            rules[pid] = layout.table_rules(pg.image)
+        except Exception:
+            rules[pid] = None
+    groups = {}
+    for r in rows:
+        if r.page in rules and rules[r.page] and r.box:
+            groups.setdefault(r.page, []).append(r)
+    for pid, rs in groups.items():
+        fx0, fx1, ys = rules[pid]
+        kou = sorted([r for r in rs if "purpose" in r.meta], key=lambda r: r.box[1])
+        for r in rs:
+            if "purpose" in r.meta:
+                continue
+            yb = r.box[3]                    # 表題部: 最後の行(原因の日付)が入っている罫線の間
+            above = [y for y in ys if y < yb - 4]
+            below = [y for y in ys if y > yb - 4]
+            if above and below and below[0] - above[-1] < 400:
+                r.box = (fx0, above[-1], fx1, below[0])
+        bands = {}
+        for r in kou:
+            y0 = r.box[1] + 8
+            above = [y for y in ys if y <= y0]
+            below = [y for y in ys if y > y0]
+            top = above[-1] if above and y0 - above[-1] < 250 else r.box[1] - 8
+            bot = below[0] if below else r.box[3] + 8
+            bands.setdefault((top, bot), []).append(r)
+        for (top, bot), members in bands.items():
+            members.sort(key=lambda r: r.box[1])
+            for i, r in enumerate(members):
+                y0 = top if i == 0 else max(top, members[i].box[1] - 8)
+                y1 = bot if i == len(members) - 1 else max(y0 + 10, members[i + 1].box[1] - 8)
+                r.box = (fx0, int(y0), fx1, int(y1))
+                if len(members) > 1:
+                    r.meta["set"] = f"{int(top)}-{int(bot)}"
+
+
 def parse_certificate(pages: List[Page]) -> Parcel:
     """同じ証明書(連続する現行登記簿ページ)を1地番として解析する。"""
     pages = [p for p in pages if not p.excluded]
@@ -349,4 +393,8 @@ def parse_certificate(pages: List[Page]) -> Parcel:
         if r.meta.get("skip"):
             parcel.skipped.append(f"{r.date} {r.note}")
     parcel.rows = rows_h + rows_k
+    try:
+        snap_boxes(parcel.rows, pages)
+    except Exception:
+        pass
     return parcel

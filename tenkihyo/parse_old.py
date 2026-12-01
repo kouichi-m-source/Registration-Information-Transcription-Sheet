@@ -141,34 +141,115 @@ def _half_section(lines: List[Line], hx: tuple, y_top: int, y_lim: int, fallback
     return fallback
 
 
+SEC_OTHER = "他"          # 乙・丙・丁・戊区など、所有権以外の権利部(転記しない)
+
+_HEAD_KEYS = (
+    (SEC_HYO, re.compile(r"部題表|表題部|題表|部題")),
+    (SEC_KOU, re.compile(r"^[(（]?甲[)）]?区?$|甲区|甲部|権有所|所有権|有所")),
+    (SEC_OTHER, re.compile(r"^[(（]?[乙丙丁戊][)）]?[区部]?$|乙区|丙区|丁区|戊区|地上|永小作|役地|先取|質権|抵当|賃借")),
+)
+
+
+def _heading_kind(text: str) -> str:
+    t = norm(text).replace(" ", "")
+    for sct, rx in _HEAD_KEYS:
+        if rx.search(t):
+            return sct
+    return ""
+
+
+def _block_section(heads, x0: int, x1: int, fallback: str) -> str:
+    """マスの上の見出し(表題部・甲・乙・丙・丁…)から、そのマスの区分を決める。heads: [(区分, 左, 右)]"""
+    best, bo = "", 0
+    for sct, hx0, hx1 in heads:
+        ov = min(x1, hx1) - max(x0, hx0)
+        if ov > bo and ov >= 0.3 * min(x1 - x0, hx1 - hx0):
+            best, bo = sct, ov
+    return best or fallback
+
+
+# 見出しの文字が読めない時の手がかり: 区ごとに出てくる言葉(崩し字のOCRでも拾えるものだけ)
+_WORDS = {
+    SEC_HYO: re.compile(r"番地|分割|合併|合筆|分筆|地番|宅地|山林|畑|原野|雑種|反別|畝|坪|地目|地積|字|郡|村|町名|表示|変更|地目|数枚"),
+    SEC_KOU: re.compile(r"所有|取得|移転|買収|売買|相続|譲渡|贈与|保存|商号|名称|名稱|株式|會社|会社|権利保全|交換"),
+    SEC_OTHER: re.compile(r"地代|存続|期間|利息|債|貸|抵当|質|賃借|地上|永小作|据置|返済|弁済|元金|支払|担保|賃料"),
+}
+
+
+def _score_section(lines: List[Line], x0: int, x1: int, y0: int, y1: int) -> str:
+    txt = to_new_chars("".join(norm(l.text) for l in lines if x0 <= (l.x0 + l.x1) / 2 < x1
+                               and y0 <= (l.y0 + l.y1) / 2 < y1 and l.conf >= 0.45))
+    sc = {k: len(rx.findall(txt)) for k, rx in _WORDS.items()}
+    ranked = sorted(sc.items(), key=lambda kv: -kv[1])
+    if ranked[0][1] >= 2 and ranked[0][1] - ranked[1][1] >= 2:
+        return ranked[0][0]
+    return ""
+
+
 def page_cells(pg: Page, lines: List[Line]):
-    """旧登記簿・台帳のマス一覧 [(box, 区分, 読む順の番号, 領域)]。見つからなければ空(従来の帯に戻る)。
-    区分: 表題部/甲区/乙区/""(不明)。領域: 台帳の「地目地積」「所有権」など。"""
+    """旧登記簿・台帳のマス一覧 [(box, 区分, 読む順の番号, 領域, 黒の割合)]。見つからなければ空(従来の帯に戻る)。
+    区分: 表題部/甲区/他(乙・丙・丁・戊など)/""(不明)。領域: 台帳の「地目地積」「所有権」。
+      ・罫線の外(欄外)は含めない
+      ・見開きは半ページずつ、右→左の順。区分は見出し(部題表・甲・乙…)、読めなければ中身の言葉で判定する
+        (1ページを4つに分けた様式は、背の高い縦罫線でブロックに分けて判定する)
+      ・台帳は、上段(地目・地積)と下段(権利者)を別々に右→左へ読む。右端の所在・見出しの欄は除く"""
     geo = layout._analyze(pg.image)
     if not geo.ok:
         return []
     halves = layout.half_ranges(pg.image, geo)
     inv = 1.0 / geo.sc
     y_top = int(geo.top * inv)
-    y_lim = int((geo.top + 0.2 * (geo.bot - geo.top)) * inv)
+    y_bot = int(geo.bot * inv)
+    y_lim = int((geo.top + 0.22 * (geo.bot - geo.top)) * inv)
     fb = pg.section if pg.section in (SEC_HYO, SEC_KOU, SEC_OTSU) else ""
-    secs = [_half_section(lines, hx, y_top, y_lim, fb if len(halves) == 1 else "") for hx in halves]
-    single = {i for i, sct in enumerate(secs) if sct == SEC_HYO}
-    cells = layout.find_cells(pg.image, single_tier=single, geo=geo)
+    dai = pg.doc_type == DOC_DAICHO
+    secs = [_half_section(lines, hx, y_top, y_lim, "") for hx in halves]
+    heads = []
+    for l in lines:
+        if y_top - 10 <= l.y0 <= y_lim:
+            k = _heading_kind(l.text)
+            if k:
+                heads.append((k, l.x0, l.x1))
+    # ブロック(半ページ、または背の高い縦罫線で区切られた範囲)ごとの区分
+    blocks = []         # (x0, x1, 区分)
+    br = layout.block_ranges(geo)
+    per_half = {}
+    for bx0, bx1, hi in br:
+        per_half[hi] = per_half.get(hi, 0) + 1
+    for bx0, bx1, hi in br:
+        bx0, bx1 = int(bx0 * inv), int(bx1 * inv)
+        sct = _block_section(heads, bx0, bx1, "")
+        if not sct and per_half.get(hi) == 1:
+            sct = secs[hi] if hi < len(secs) else ""
+        if not sct and not dai:
+            sct = _score_section(lines, bx0, bx1, y_top, y_bot)
+        if not sct:
+            sct = fb if len(halves) == 1 and not dai else ""
+        blocks.append((bx0, bx1, "他" if sct == SEC_OTSU else sct))
+    cells = layout.find_cells(pg.image, geo=geo)
     out = []
     n_by = {}
-    dai = pg.doc_type == DOC_DAICHO
     for c in cells:
-        sct = secs[c.half] if c.half < len(secs) else ""
         x0, y0, x1, y1 = c.box
+        cx = (x0 + x1) / 2
+        sct = next((b[2] for b in blocks if b[0] <= cx < b[1]), "")
         parts = [(c.box, "")]
         if dai and (y1 - y0) > 200:         # 台帳の縦長の列: 上が地目・地積、下が所有権(全体の約6割の位置で分ける)
             ym = int(y0 + 0.58 * (y1 - y0))
             parts = [((x0, y0, x1, ym), "地目地積"), ((x0, ym, x1, y1), "所有権")]
         for box, reg in parts:
-            n_by[sct] = n_by.get(sct, 0) + 1
-            out.append((box, sct, n_by[sct], reg, c.ink))
-    return out
+            out.append([box, sct, 0, reg, c.ink, c.half])
+    if dai and out:
+        # 台帳の右端の列は所在・欄の名前(「名称」「年月日・事故・所有」など)の欄: 読み取りの対象にしない
+        for reg in ("地目地積", "所有権"):
+            col = [o for o in out if o[3] == reg and o[5] == 0]
+            if len(col) >= 4:
+                out.remove(max(col, key=lambda o: o[0][2]))
+    res = []
+    for o in out:
+        n_by[o[1]] = n_by.get(o[1], 0) + 1
+        res.append((o[0], o[1], n_by[o[1]], o[3], o[4]))
+    return res
 
 
 def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
@@ -205,8 +286,8 @@ def parse_old_pages(pages: List[Page], number: str) -> List[Row]:
             t = to_new_chars("".join(norm(l.text) for l in bl))
             r = None
             prefer = "genin"
-            if sct == SEC_OTSU:
-                continue                        # 乙区は転記しない
+            if sct in (SEC_OTSU, SEC_OTHER):
+                continue                        # 乙・丙・丁・戊区(所有権以外)は転記しない
             if "法務省令" in t and "移記" in t:        # 様式変更に伴う移記の記載は転記しない
                 continue
             if "分筆" in t:
@@ -287,7 +368,7 @@ def doubt_spots(pages: List[Page]):
         good = [l for l in lines if l.conf >= 0.6]
         cells = []
         try:
-            cells = [c for c in page_cells(pg, _merge_lines(pg)) if c[1] != SEC_OTSU]
+            cells = [c for c in page_cells(pg, _merge_lines(pg)) if c[1] not in (SEC_OTSU, SEC_OTHER)]
         except Exception:
             cells = []
         if (pg.doc_type == DOC_DAICHO or len(good) < 8) and len(cells) >= 3:
