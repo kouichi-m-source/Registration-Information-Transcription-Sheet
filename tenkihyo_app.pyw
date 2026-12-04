@@ -20,6 +20,7 @@ from tenkihyo.config import DATA_DIR, Settings, ensure_dirs
 from tenkihyo.helptext import TOPICS
 from tenkihyo.model import COLS, COL_KEYS, DOC_TYPES
 from tenkihyo.project import Project
+from tenkihyo.widgets import BusyBar, Card, DropButton
 
 ensure_dirs()
 LOG = DATA_DIR / "logs" / "error.log"
@@ -116,7 +117,10 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("転記表作成アプリ")
-        self.geometry("1360x860")
+        w = min(1440, self.winfo_screenwidth() - 20)
+        h = min(920, self.winfo_screenheight() - 80)
+        self.geometry(f"{w}x{h}")
+        self._fonts()
         self.settings = Settings.load()
         self.pj = Project(self.settings)
         self._working = False        # 読み取りなどの処理中
@@ -137,6 +141,14 @@ class App(tk.Tk):
         for arg in sys.argv[1:2]:                     # .chiban / .tenkihyo をダブルクリックして起動した場合
             if arg.lower().endswith((".chiban", ".tenkihyo")) and os.path.isfile(arg):
                 self.after(400, lambda f=arg: self._open_path(f))
+
+    def _fonts(self):
+        """標準より少し大きい文字にする(行の高さも合わせる)。"""
+        for name in ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkMenuFont", "TkFixedFont"):
+            tkfont.nametofont(name).configure(size=11)
+        lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        ttk.Style().configure("Treeview", rowheight=lh + 8)
+        self.option_add("*TCombobox*Listbox.font", "TkDefaultFont")
 
     # ---------------------------------------------------------------- 起動・終了・保存ファイル
     def _startup_restore(self):
@@ -310,16 +322,16 @@ class App(tk.Tk):
             return
         dlg = self._howto = tk.Toplevel(self)
         dlg.title("使い方")
-        dlg.geometry("1120x680")
+        dlg.geometry(f"{min(1240, self.winfo_screenwidth() - 40)}x{min(780, self.winfo_screenheight() - 80)}")
         pw = ttk.PanedWindow(dlg, orient="horizontal")
         pw.pack(fill="both", expand=True, padx=6, pady=6)
-        lb = tk.Listbox(pw, exportselection=False, width=28, font=("", 11), activestyle="none")
+        lb = tk.Listbox(pw, exportselection=False, width=28, font=("", 13), activestyle="none")
         pw.add(lb, weight=0)
         for name, _ in TOPICS:
             lb.insert("end", name)
         right = ttk.Frame(pw)
         pw.add(right, weight=1)
-        t = scrolledtext.ScrolledText(right, wrap="word", font=("", 11), padx=10, pady=8, spacing1=2)
+        t = scrolledtext.ScrolledText(right, wrap="word", font=("", 13), padx=10, pady=8, spacing1=2)
         t.pack(fill="both", expand=True)
 
         imgs = []
@@ -333,7 +345,7 @@ class App(tk.Tk):
             imgs.clear()
             t.insert("1.0", TOPICS[i][0] + "\n\n")
             t.tag_add("h", "1.0", "1.end")
-            t.tag_configure("h", font=("", 14, "bold"), foreground="#1F3A5F")
+            t.tag_configure("h", font=("", 16, "bold"), foreground="#1F3A5F")
             width = max(500, min(960, t.winfo_width() - 50))
             for part in _re.split(r"\{\{img:([^}]+)\}\}", TOPICS[i][1]):
                 if part.endswith(".png") and _re.fullmatch(r"[\w\-]+\.png", part):
@@ -376,84 +388,103 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- UI
     def _ui(self):
-        self.prog = ttk.Progressbar(self, mode="determinate")
-        self.prog.pack(fill="x", padx=6, pady=(6, 0))
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=6, pady=(6, 0))
+        ttk.Button(top, text="使い方", command=self.howto).pack(side="right", padx=(8, 0))
+        acts = ttk.Frame(top)
+        acts.pack(side="left")
+        idle = lambda: not self._working
+        DropButton(acts, "読み取る", [("資料を追加して読み取る…", self.pick_files),
+                                  ("フォルダごと追加して読み取る…", self.pick_dir)], idle).pack(side="left", ipady=2)
+        DropButton(acts, "AI相談", [("AI相談セットを出力", self.make_sets),
+                                  ("AIの回答を取り込む…", self.import_answer)], idle).pack(side="left", padx=6, ipady=2)
+        ttk.Button(acts, text="転記表Excel出力", command=self.export).pack(side="left", ipady=2)
+        self.busy = BusyBar(acts)                      # 読み込み中だけボタンの位置に重ねる
         self.status = tk.StringVar(value="資料(PDF・JPEG等)を選んでください。読み込むたびに追加されます。")
-        ttk.Label(self, textvariable=self.status).pack(fill="x", padx=8)
+        sl = ttk.Label(top, textvariable=self.status, anchor="w", justify="left")
+        sl.pack(side="left", fill="x", expand=True, padx=(14, 0))
+        sl.bind("<Configure>", lambda e: sl.configure(wraplength=max(200, e.width - 8)))
 
         pw = ttk.PanedWindow(self, orient="horizontal")
         pw.pack(fill="both", expand=True, padx=6, pady=6)
         left = ttk.Frame(pw)
-        pw.add(left, weight=1)
+        pw.add(left, weight=0)
         af = ttk.LabelFrame(left, text="所在(B1に入る)")
-        af.pack(fill="x", pady=(0, 4))
-        self.addr = tk.Text(af, height=3, width=14, wrap="char", font=("", 10))
+        af.pack(fill="x", pady=(0, 6))
+        self.addr = tk.Text(af, height=3, width=14, wrap="char", font="TkTextFont")
         self.addr.pack(fill="x", padx=3, pady=3)
         self.addr.bind("<KeyRelease>", lambda e: self._addr_edited())
-        ttk.Label(left, text="地番").pack(anchor="w")
-        self.plist = tk.Listbox(left, exportselection=False, width=14)
+        pcard = Card(left, [("parcel", "地番")])
+        pcard.pack(fill="both", expand=True, padx=(0, 4))
+        pbody = pcard.body("parcel")
+        ttk.Button(pbody, text="地番を修正…", command=self.rename_parcel_dialog).pack(side="bottom", fill="x", pady=(6, 0))
+        self.plist = tk.Listbox(pbody, exportselection=False, width=14, height=6, borderwidth=0,
+                                highlightthickness=1, highlightbackground="#C4C8CD")
         self.plist.pack(fill="both", expand=True)
         self.plist.bind("<<ListboxSelect>>", lambda e: self._select_parcel())
-        ttk.Button(left, text="地番を修正…", command=self.rename_parcel_dialog).pack(fill="x", pady=(4, 0))
+        pcard.fit()
 
         mid = ttk.Frame(pw)
         pw.add(mid, weight=5)
-        nb = ttk.Notebook(mid)
-        nb.pack(fill="both", expand=True)
-        # ページ一覧: タブの行の右端に重ねて置く(1行ぶん節約)
-        st = ttk.Style()
-        st.configure("Small.TButton", padding=(8, 1))
-        bt = ttk.Frame(mid)
-        ttk.Button(bt, text="ページ一覧(地番・種類の修正)", style="Small.TButton",
-                   command=self.pages_dialog).pack(side="left")
-        bt.place(relx=1.0, x=-2, y=0, anchor="ne")
+        card = Card(mid, [("rows", "転記表の行"), ("unread", "未読領域(機械が読めなかった所)")])
+        card.pack(fill="both", expand=True)
+        # ページ一覧: 見出し札の行の右端に置く
+        ttk.Button(mid, text="ページ一覧(地番・種類の修正)", command=self.pages_dialog).place(
+            relx=1.0, x=-2, y=0, anchor="ne")
         # --- 転記表の行
-        t1 = ttk.Frame(nb)
-        nb.add(t1, text="転記表の行")
+        t1 = card.body("rows")
         cols = ["確度", "順位番号"] + COLS + ["元ファイル(頁)", "要確認の理由"]
+        st = ttk.Style()
         lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
         st.configure("Tall.Treeview", rowheight=lh * 3 + 6)
-        self.tree = ttk.Treeview(t1, columns=cols, show="headings", height=6, style="Tall.Treeview")
-        for c, w in zip(cols, (36, 56, 80, 80, 110, 64, 64, 130, 100, 150, 300)):
-            self.tree.heading(c, text=c)
-            last = c == "要確認の理由"
-            self.tree.column(c, width=w, anchor="w", stretch=last, minwidth=w)
-        self._wrap_w = 0
-        self.tree.bind("<Configure>", lambda e: self.after(150, self._rewrap))
-        for k, bg in CONF_BG.items():
-            self.tree.tag_configure(k, background=bg)
-        sy = ttk.Scrollbar(t1, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sy.set)
-        sy.pack(side="right", fill="y")
-        self.reason_full = tk.StringVar(value="")
-        ttk.Label(t1, textvariable=self.reason_full, wraplength=900, justify="left",
-                  foreground="#7A3E00").pack(side="bottom", fill="x", padx=4, pady=2)
-        self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_source())
-        self.tree.bind("<Double-1>", lambda e: self.edit_row())
-        self.tree.bind("<Delete>", lambda e: self.delete_rows())
-        bt = ttk.Frame(t1)
-        bt.pack(fill="x", pady=3, before=self.tree)
+        bt = ttk.Frame(t1, style="rows.Card.TFrame")
+        bt.pack(side="top", fill="x", pady=(0, 6))
         ttk.Button(bt, text="修正する(ダブルクリック)", command=self.edit_row).pack(side="left")
         ttk.Button(bt, text="行を追加", command=lambda: self.add_row_dialog()).pack(side="left", padx=6)
         ttk.Button(bt, text="選んだ行を削除(Delete)", command=self.delete_rows).pack(side="left", padx=6)
         ttk.Button(bt, text="削除した行を見る/戻す", command=self.deleted_dialog).pack(side="left", padx=6)
+        self.reason_full = tk.StringVar(value="")
+        rl = ttk.Label(t1, textvariable=self.reason_full, justify="left", foreground="#7A3E00",
+                       style="rows.Card.TLabel")
+        rl.pack(side="bottom", fill="x", padx=4, pady=(2, 0))
+        rl.bind("<Configure>", lambda e: rl.configure(wraplength=max(300, e.width - 8)))
+        tf = ttk.Frame(t1)
+        tf.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tf, columns=cols, show="headings", height=4, style="Tall.Treeview")
+        for c, w in zip(cols, (44, 76, 92, 64, 90, 72, 72, 150, 90, 164, 232)):
+            self.tree.heading(c, text=c)
+            last = c == "要確認の理由"
+            self.tree.column(c, width=w, anchor="w", stretch=last, minwidth=w)
+        sy = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        sx = ttk.Scrollbar(tf, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+        sy.pack(side="right", fill="y")
+        sx.pack(side="bottom", fill="x")
+        self.tree.pack(fill="both", expand=True)
+        self._wrap_w = 0
+        self.tree.bind("<Configure>", lambda e: self.after(150, self._rewrap))
+        for k, bg in CONF_BG.items():
+            self.tree.tag_configure(k, background=bg)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._show_source())
+        self.tree.bind("<Double-1>", lambda e: self.edit_row())
+        self.tree.bind("<Delete>", lambda e: self.delete_rows())
         # --- 未読領域
-        t2 = ttk.Frame(nb)
-        nb.add(t2, text="未読領域(機械が読めなかった所)")
-        ttk.Label(t2, text="ここに出る範囲は転記表の行になっていません。画像を見て、行を追加してください。").pack(anchor="w")
-        bt2 = ttk.Frame(t2)
-        bt2.pack(fill="x", pady=3)
+        t2 = card.body("unread")
+        ttk.Label(t2, text="ここに出る範囲は転記表の行になっていません。画像を見て、行を追加してください。",
+                  style="unread.Card.TLabel").pack(anchor="w")
+        bt2 = ttk.Frame(t2, style="unread.Card.TFrame")
+        bt2.pack(fill="x", pady=6)
         ttk.Button(bt2, text="ここから行を追加", command=self.add_from_spot).pack(side="left")
         ttk.Button(bt2, text="この箇所は不要(一覧から外す)", command=self.drop_spot).pack(side="left", padx=6)
         scols = ("ページ", "元ファイル(頁)", "地番", "理由")
-        self.stree = ttk.Treeview(t2, columns=scols, show="headings", height=11)
-        for c, w in zip(scols, (60, 260, 100, 380)):
+        self.stree = ttk.Treeview(t2, columns=scols, show="headings", height=6)
+        for c, w in zip(scols, (72, 300, 120, 460)):
             self.stree.heading(c, text=c)
             self.stree.column(c, width=w)
         self.stree.pack(fill="both", expand=True)
         self.stree.bind("<<TreeviewSelect>>", lambda e: self._show_spot())
         self.stree.bind("<Double-1>", lambda e: self.add_from_spot())
+        card.fit()
         # --- 画像(該当箇所のアップ + 用紙全体)
         img = ttk.Frame(mid)
         img.pack(fill="both", expand=True, pady=4)
@@ -470,16 +501,23 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- 実行
     def _progress(self, ph, i, n, msg):
-        def f():
-            self.prog.configure(maximum=max(1, n), value=i)
-            self.status.set(f"{ph}: {msg}")
-        self.after(0, f)
+        self.after(0, lambda: self.busy.update_progress(i, n, f"{ph}: {msg}"))
+
+    def _blocked(self) -> bool:
+        """読み込み中は、読み取り・AI相談・出力を受け付けない。"""
+        if self._working:
+            messagebox.showinfo("処理中", "読み取りの処理中です。終わってから操作してください。")
+        return self._working
 
     def _run_bg(self, fn, done):
         self._working = True
+        if DropButton._open_one:
+            DropButton._open_one.close()
+        self.busy.show("読み取り中…")
 
         def finish(r, err):
             self._working = False
+            self.busy.hide()
             done(r, err)
 
         def w():
@@ -492,12 +530,16 @@ class App(tk.Tk):
         threading.Thread(target=w, daemon=True).start()
 
     def pick_files(self):
+        if self._blocked():
+            return
         fs = filedialog.askopenfilenames(initialdir=self.settings.last_input_dir or None,
                                          filetypes=[("資料", "*.pdf *.jpg *.jpeg *.png *.tif *.tiff"), ("すべて", "*.*")])
         if fs:
             self._start(list(fs))
 
     def pick_dir(self):
+        if self._blocked():
+            return
         d = filedialog.askdirectory(initialdir=self.settings.last_input_dir or None)
         if d:
             self._start([d])
@@ -508,7 +550,6 @@ class App(tk.Tk):
         self.status.set("読み取りを開始します(数分かかります)")
 
         def done(n, err):
-            self.prog.configure(value=0)
             if err:
                 messagebox.showerror("読み取りに失敗しました", f"{err}\n\n詳細: {LOG}")
                 self.status.set("失敗")
@@ -702,7 +743,7 @@ class App(tk.Tk):
         tv = ttk.Treeview(dlg, columns=cols, show="headings", height=14)
         for c in cols:
             tv.heading(c, text=c)
-            tv.column(c, width=110 if c != "元ファイル(頁)" else 220)
+            tv.column(c, width=130 if c != "元ファイル(頁)" else 260)
         tv.pack(fill="both", expand=True, padx=6, pady=6)
 
         def fill():
@@ -857,9 +898,11 @@ class App(tk.Tk):
         "  ・取り込むとき、そのセットのフォルダ(set.json がある所)を選ぶ\n"
         "  ・回答は「AIの回答を取り込む」の貼り付け欄に貼る(answer.txt に貼って保存しておき、\n"
         "    「テキストファイルから」で読み込んでもよい)\n"
-        "  ・取り込んだ回答は確度「中」まで。画像と見比べて承認すると「高」になる")
+        "  ・取り込んだ回答は確度「中」まで。画像と見比べて、「高」を選んで保存すると確定する")
 
     def make_sets(self):
+        if self._blocked():
+            return
         if not self.pj.spots:
             messagebox.showinfo("AI相談セット", "AIに相談する箇所はありません。")
             return
@@ -893,6 +936,8 @@ class App(tk.Tk):
         ttk.Button(bt, text="閉じる", command=dlg.destroy).pack(side="left", padx=4)
 
     def import_answer(self):
+        if self._blocked():
+            return
         d = filedialog.askdirectory(title="取り込むセットのフォルダ(set.json がある所)",
                                     initialdir=self.settings.last_output_dir or None)
         if not d:
@@ -931,7 +976,7 @@ class App(tk.Tk):
         dlg.title("ページ一覧")
         cols = ("ページ", "元ファイル", "頁", "種類", "地番", "除外")
         tv = ttk.Treeview(dlg, columns=cols, show="headings", height=20)
-        for c, w in zip(cols, (60, 280, 40, 90, 110, 60)):
+        for c, w in zip(cols, (72, 340, 52, 110, 140, 72)):
             tv.heading(c, text=c)
             tv.column(c, width=w)
         tv.pack(fill="both", expand=True, padx=6, pady=6)
@@ -971,6 +1016,8 @@ class App(tk.Tk):
         ttk.Label(f, text="(ダブルクリックでページを拡大表示)").pack(side="left")
 
     def export(self):
+        if self._blocked():
+            return
         if not self.pj.parcels:
             messagebox.showinfo("出力", "先に資料を読み取ってください。")
             return

@@ -169,11 +169,12 @@ def main():
 
 
 # ------------------------------------------------------------------ 注釈と図
+MAIN_MARKS = [(236, 13), (112, 66), (862, 52), (1318, 52), (140, 86), (130, 300),
+              (570, 94), (1196, 91), (640, 330), (200, 600), (960, 600)]
 def annotate():
     im = Image.open(OUT / "main_plain.png").convert("RGB")
     d = ImageDraw.Draw(im)
-    for n, xy in enumerate([(236, 14), (140, 130), (130, 262), (140, 868), (474, 93), (1124, 93), (1000, 355),
-                            (1250, 490), (190, 640), (940, 640)], start=1):
+    for n, xy in enumerate(MAIN_MARKS, start=1):
         circle(d, xy, n)
     im.save(OUT / "main.png")
     im = Image.open(OUT / "edit_plain.png").convert("RGB")
@@ -223,7 +224,7 @@ def flow(name, title, steps, note=None, w=1100, h=260):
 def diagrams():
     flow("flow_all.png", "全体の流れ",
          [("1 資料を\n読み込む", BLUE), ("2 画面で確認・\n修正する", BLUE), ("3 読めない所を\n補う", BLUE), ("4 Excelに\n出力する", NAVY)],
-         "メニュー: ファイル → 資料を追加して読み取る / (確認) / AI相談セット・未読領域・手入力 / 転記表Excelを出力")
+         "上のボタン: 読み取る / (画面で確認) / AI相談・未読領域・手入力 / 転記表Excel出力")
     flow("flow_ai.png", "AIに相談する流れ",
          [("出す\nAI相談セットを出力", BLUE), ("渡す\nimages.png を添付\nprompt の文章を貼る", "#6B7F99"),
           ("AIが回答\n(【1】【2】…)", "#8A6D3B"), ("取り込む\nAIの回答を取り込む", NAVY)],
@@ -231,7 +232,7 @@ def diagrams():
     flow("flow_save.png", "保存と再開の流れ",
          [("作業する", BLUE), ("ファイル →\n上書き保存", "#6B7F99"), ("アプリを閉じる\n(保存しないと消える)", "#8A6D3B"),
           ("次回: ファイル →\n開く", NAVY)],
-         "保存ファイル(.tenkihyo)にはページ画像も入ります。元のPDFがなくても、続きから再開できます。", h=270)
+         "保存ファイル(.chiban)にはページ画像も入ります。元のPDFがなくても、続きから再開できます。", h=270)
     im = Image.new("RGB", (1000, 190), "white")
     d = ImageDraw.Draw(im)
     d.text((20, 14), "確度の色", font=font(26), fill=NAVY)

@@ -21,6 +21,7 @@ engines/*
 *.tif
 *.tiff
 *.bmp
+*.png
 !assets/**
 # 様式テンプレート(空の様式)は管理する
 !templates/*.xlsx
