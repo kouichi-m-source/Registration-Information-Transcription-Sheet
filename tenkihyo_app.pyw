@@ -134,6 +134,9 @@ class App(tk.Tk):
         self.bind_all("<Control-s>", lambda e: self.file_save())
         self.bind_all("<Control-o>", lambda e: self.file_open())
         self._tick_title()
+        for arg in sys.argv[1:2]:                     # .chiban / .tenkihyo をダブルクリックして起動した場合
+            if arg.lower().endswith((".chiban", ".tenkihyo")) and os.path.isfile(arg):
+                self.after(400, lambda f=arg: self._open_path(f))
 
     # ---------------------------------------------------------------- 起動・終了・保存ファイル
     def _startup_restore(self):
@@ -174,13 +177,13 @@ class App(tk.Tk):
         return True
 
     def file_save(self) -> bool:
-        if self.pj.file:
+        if self.pj.file and Path(self.pj.file).suffix.lower() == ".chiban":
             return self._save_to(self.pj.file)
         return self.file_save_as()
 
     def file_save_as(self) -> bool:
-        f = filedialog.asksaveasfilename(defaultextension=".tenkihyo", initialfile="作業.tenkihyo",
-                                         filetypes=[("転記表の作業ファイル", "*.tenkihyo")])
+        f = filedialog.asksaveasfilename(defaultextension=".chiban", initialfile="地番データ.chiban",
+                                         filetypes=[("地番データ(.chiban)", "*.chiban")])
         return self._save_to(f) if f else False
 
     def _save_to(self, f) -> bool:
@@ -196,9 +199,13 @@ class App(tk.Tk):
     def file_open(self):
         if not self._confirm_discard("開く"):
             return
-        f = filedialog.askopenfilename(filetypes=[("転記表の作業ファイル", "*.tenkihyo"), ("すべて", "*.*")])
+        f = filedialog.askopenfilename(filetypes=[("地番データ(.chiban)・旧作業ファイル(.tenkihyo)", "*.chiban *.tenkihyo"),
+                                                  ("すべて", "*.*")])
         if not f:
             return
+        self._open_path(f)
+
+    def _open_path(self, f):
         try:
             self.pj.open_file(f)
         except Exception as e:

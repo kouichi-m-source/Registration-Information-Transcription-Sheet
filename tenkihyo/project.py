@@ -23,6 +23,11 @@ from .parse_current import parse_certificate
 from .parse_old import doubt_spots, parse_old_pages
 from .textutil import find_parcels
 
+BUNDLE = "bundle.json"
+BUNDLE_APP = "chiban-bundle"
+BUNDLE_VER = 1
+OWN_KEYS = ("app", "ver", "meta", "common", "tenki")      # 転記表アプリが書く部分。ほか(hensen など)は持ち越す
+
 Progress = Callable[[str, int, int, str], None]      # (フェーズ, 現在, 全体, メッセージ)
 UNKNOWN = "(地番不明)"
 
@@ -47,6 +52,7 @@ class Project:
         self.address_manual = False            # 人が入力・修正したか(Trueなら自動入力で上書きしない)
         self.dirty = False                     # 最後にファイルへ保存してから変更があるか
         self.file: Optional[Path] = None       # いま開いている保存ファイル
+        self._extra: dict = {}                 # 開いたファイルのうち、このアプリが書かない部分(変遷図アプリの hensen など)
 
     # ------------------------------------------------ 保存
     def save(self):
@@ -145,37 +151,102 @@ class Project:
     def new_project(self):
         self.discard_work()
 
+    def common_sheets(self) -> list:
+        """転記表Excelと同じ中身を、シートごとの二次元配列にしたもの(変遷図アプリが読む `common`)。"""
+        import tempfile
+        import openpyxl
+        from datetime import date, datetime
+        from openpyxl.utils.datetime import to_excel
+        with tempfile.TemporaryDirectory() as td:
+            xp = Path(td) / "t.xlsx"
+            self.export(str(xp))
+            wb = openpyxl.load_workbook(xp, data_only=True)
+            sheets = []
+            for ws in wb.worksheets:
+                if ws.title == "様式":
+                    continue
+                rows = []
+                for row in ws.iter_rows(values_only=True):
+                    row = [to_excel(v) if isinstance(v, (datetime, date)) else v for v in row]
+                    while row and row[-1] in (None, ""):
+                        row.pop()
+                    rows.append(row)
+                while rows and not rows[-1]:
+                    rows.pop()
+                sheets.append({"name": ws.title, "rows": rows})
+            wb.close()
+        return sheets
+
+    @staticmethod
+    def _read_bundle(path):
+        """保存ファイル(.chiban=zip)から bundle.json を読む。なければ None。"""
+        try:
+            with zipfile.ZipFile(path) as z:
+                if BUNDLE in z.namelist():
+                    return json.loads(z.read(BUNDLE).decode("utf-8-sig"))
+        except Exception:
+            pass
+        return None
+
     def save_file(self, path) -> Path:
-        """いまの作業(行・承認・削除履歴・未読領域・ページ画像)を1ファイルに保存する。"""
+        """いまの作業を `.chiban`(zip: bundle.json + pages/画像)に保存する。
+        変遷図アプリが書いた部分(hensen など)は、保存の直前にディスクから読み直して、そのまま持ち越す。"""
         path = Path(path)
         self.save()
         d = json.loads((self.work / "project.json").read_text(encoding="utf-8"))
         for pg in d["pages"]:
             pg["image"] = "pages/" + Path(pg["image"]).name
-        d["format"] = 1
+        extra = dict(self._extra)
+        for cand in (path, self.file):                    # 最新のディスクの内容を優先
+            if cand and Path(cand).exists():
+                b = self._read_bundle(cand)
+                if b is not None:
+                    extra = {k: v for k, v in b.items() if k not in OWN_KEYS}
+                    break
+        from datetime import datetime, timezone
+        bundle = {"app": BUNDLE_APP, "ver": BUNDLE_VER,
+                  "meta": {"tenkiSavedAt": datetime.now(timezone.utc).isoformat()},
+                  "common": {"sheets": self.common_sheets()}, "tenki": d}
+        bundle.update(extra)
         tmp = path.with_name(path.name + ".tmp")
         with zipfile.ZipFile(tmp, "w") as z:
-            z.writestr("project.json", json.dumps(d, ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED)
+            z.writestr(BUNDLE, json.dumps(bundle, ensure_ascii=False), compress_type=zipfile.ZIP_DEFLATED)
             for pg in self.pages:
                 im = Path(pg.image)
                 if im.exists():
                     z.write(im, "pages/" + im.name, compress_type=zipfile.ZIP_STORED)
         os.replace(tmp, path)
+        self._extra = extra
         self.file = path
         self.dirty = False
         return path
 
     def open_file(self, path) -> None:
-        """保存ファイルを開く(いまの作業は捨てる)。"""
+        """保存ファイル(.chiban、または旧形式の .tenkihyo)を開く(いまの作業は捨てる)。"""
         path = Path(path)
+        legacy = False
         with zipfile.ZipFile(path) as z:
-            d = json.loads(z.read("project.json").decode("utf-8"))
-            if "pages" not in d:
+            names = z.namelist()
+            if BUNDLE in names:
+                b = json.loads(z.read(BUNDLE).decode("utf-8-sig"))
+                if b.get("app") != BUNDLE_APP:
+                    raise ValueError("地番データ(.chiban)ではありません")
+                d = b.get("tenki")
+                if not isinstance(d, dict) or "pages" not in d:
+                    raise ValueError("転記表作成アプリの作業データが入っていません"
+                                     "(地番変遷図作成アプリだけで作られたファイルです)")
+                extra = {k: v for k, v in b.items() if k not in OWN_KEYS}
+            elif "project.json" in names:                  # 旧形式(.tenkihyo)
+                d = json.loads(z.read("project.json").decode("utf-8"))
+                if "pages" not in d:
+                    raise ValueError("転記表作成アプリの保存ファイルではありません")
+                legacy, extra = True, {}
+            else:
                 raise ValueError("転記表作成アプリの保存ファイルではありません")
             self.discard_work()
             pages_dir = self.work / "pages"
             pages_dir.mkdir(parents=True, exist_ok=True)
-            for name in z.namelist():
+            for name in names:
                 if name.startswith("pages/") and not name.endswith("/"):
                     out = pages_dir / Path(name).name          # 階層は作らない(安全のため)
                     out.write_bytes(z.read(name))
@@ -184,7 +255,8 @@ class Project:
         d.pop("format", None)
         (self.work / "project.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
         self.load()
-        self.file = path
+        self._extra = extra
+        self.file = None if legacy else path               # 旧形式は「名前を付けて保存」で .chiban にする
         self.dirty = False
 
     # ------------------------------------------------ 実行
