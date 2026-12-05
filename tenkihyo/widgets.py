@@ -136,12 +136,74 @@ class Card(tk.Canvas):
         self.itemconfigure(self._win, width=max(1, W - 2 * self.PAD), height=max(1, H - th - 2 * self.PAD))
 
 
-class DropButton(ttk.Button):
+class RoundButton(tk.Canvas):
+    """角の丸いボタン(白地・細い枠)。クリック、Space、Enter で実行する。"""
+    S = 3
+    FACE = {"normal": ("#FFFFFF", "#B9C0CB"), "hover": ("#EEF3FB", "#8FA6C8"), "press": ("#DCE6F6", "#7C95BB")}
+
+    def __init__(self, master, text, command=None, height=None):
+        bg = ttk.Style().lookup("TFrame", "background") or master.winfo_toplevel().cget("bg")
+        f = tkfont.nametofont("TkDefaultFont")
+        w = f.measure(text) + 34
+        h = height or f.metrics("linespace") + 18
+        super().__init__(master, width=w, height=h, highlightthickness=0, borderwidth=0, bg=bg,
+                         cursor="hand2", takefocus=1)
+        self._bg = tuple(v // 256 for v in self.winfo_rgb(bg))
+        self.text, self.command = text, command
+        self._state, self._focus, self._imgs = "normal", False, {}
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Enter>", lambda e: self._set("hover"), add="+")
+        self.bind("<Leave>", lambda e: self._set("normal"), add="+")
+        self.bind("<ButtonPress-1>", lambda e: self._set("press"))
+        self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<FocusIn>", lambda e: self._focused(True))
+        self.bind("<FocusOut>", lambda e: self._focused(False))
+        self.bind("<space>", lambda e: self.invoke())
+        self.bind("<Return>", lambda e: self.invoke())
+        self._draw()
+
+    def invoke(self):
+        if self.command:
+            self.command()
+
+    def _set(self, state):
+        self._state = state
+        self._draw()
+
+    def _focused(self, on):
+        self._focus = on
+        self._draw()
+
+    def _release(self, e):
+        inside = 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height()
+        self._set("hover" if inside else "normal")
+        if inside:
+            self.invoke()
+
+    def _draw(self):
+        W = self.winfo_width() if self.winfo_width() > 1 else int(self["width"])
+        H = self.winfo_height() if self.winfo_height() > 1 else int(self["height"])
+        key = (W, H, self._state, self._focus)
+        if key not in self._imgs:
+            S = self.S
+            face, line = [_rgb(c) for c in self.FACE[self._state]]
+            if self._focus:
+                line = _rgb("#3D6BB3")
+            im = Image.new("RGB", (W * S, H * S), self._bg)
+            ImageDraw.Draw(im).rounded_rectangle((S, S, (W - 1) * S, (H - 1) * S), 10 * S, fill=face,
+                                                 outline=line, width=int(1.3 * S))
+            self._imgs[key] = ImageTk.PhotoImage(im.resize((W, H), Image.LANCZOS))
+        self.delete("all")
+        self.create_image(0, 0, anchor="nw", image=self._imgs[key])
+        self.create_text(W // 2, H // 2, text=self.text, font="TkDefaultFont", fill="#1C2430")
+
+
+class DropButton(RoundButton):
     """クリックでも、マウスを乗せても、下に選択肢が開くボタン。"""
     _open_one = None
 
     def __init__(self, master, text, items, allowed=lambda: True):
-        super().__init__(master, text=f"{text} ▾", command=self.open)
+        super().__init__(master, f"{text} ▾", command=self.open)
         self.items = items
         self.allowed = allowed
         self.pop = None

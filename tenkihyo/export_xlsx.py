@@ -43,7 +43,7 @@ def _fit_height(ws, r: int):
 
 
 def export(parcels: Dict[str, Parcel], out_path: str, settings: Settings, base_xlsx: Optional[str] = None,
-           notes=None) -> str:
+           notes=None, addresses: Optional[Dict[str, str]] = None) -> str:
     """base_xlsx を指定すると、その転記表のコピーに地番シートを追加・置換する(他のシートは触らない)。"""
     wb = openpyxl.load_workbook(base_xlsx or TEMPLATE)
     tpl_wb = openpyxl.load_workbook(TEMPLATE)
@@ -75,7 +75,8 @@ def export(parcels: Dict[str, Parcel], out_path: str, settings: Settings, base_x
         ws = wb.copy_worksheet(tpl)
         ws.title = name
         ws.freeze_panes = "A4"
-        ws["B1"] = f"{settings.address_prefix}{num}"
+        addr = settings.address_prefix if addresses is None else addresses.get(num, "")
+        ws["B1"] = f"{addr}{num}"
         last = ws.max_row
         r0 = 4
         data_rows = [r for r in p.rows if not r.meta.get("skip")]

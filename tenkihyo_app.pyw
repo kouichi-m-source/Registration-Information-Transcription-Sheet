@@ -17,10 +17,12 @@ from tkinter import font as tkfont
 from PIL import Image, ImageDraw, ImageTk
 
 from tenkihyo.config import DATA_DIR, Settings, ensure_dirs
+from tenkihyo.dialogs import AiPreview, DictionaryWindow, register_glyph
+from tenkihyo.dictionary import find_similar
 from tenkihyo.helptext import TOPICS
 from tenkihyo.model import COLS, COL_KEYS, DOC_TYPES
 from tenkihyo.project import Project
-from tenkihyo.widgets import BusyBar, Card, DropButton
+from tenkihyo.widgets import BusyBar, Card, DropButton, RoundButton
 
 ensure_dirs()
 LOG = DATA_DIR / "logs" / "error.log"
@@ -49,8 +51,10 @@ def open_folder(path):
 class Viewer(tk.Toplevel):
     """用紙全体を拡大・縮小・ドラッグ移動して見る。赤枠=該当箇所。"""
 
-    def __init__(self, master, image_path, box=None, title="用紙全体"):
+    def __init__(self, master, image_path, box=None, title="用紙全体", pick=False):
         super().__init__(master)
+        self.app = master if isinstance(master, App) else master.master
+        self.source = title
         self.title(title)
         self.geometry("1100x800")
         self.im = Image.open(image_path).convert("RGB")
@@ -61,6 +65,9 @@ class Viewer(tk.Toplevel):
                      ("全体を表示", self.fit), ("等倍(100%)", lambda: self.set_scale(1.0)),
                      ("該当箇所へ", self.goto_box)):
             ttk.Button(bar, text=t, command=f).pack(side="left", padx=2, pady=3)
+        self.picking = tk.BooleanVar(self, pick)
+        ttk.Checkbutton(bar, text="文字を囲んで辞書に登録", variable=self.picking, style="Toolbutton",
+                        command=self._pick_mode).pack(side="left", padx=10)
         self.lab = ttk.Label(bar, text="")
         self.lab.pack(side="left", padx=10)
         fr = ttk.Frame(self)
@@ -72,13 +79,53 @@ class Viewer(tk.Toplevel):
         sy.pack(side="right", fill="y")
         sx.pack(side="bottom", fill="x")
         self.cv.pack(fill="both", expand=True)
-        self.cv.bind("<ButtonPress-1>", lambda e: self.cv.scan_mark(e.x, e.y))
-        self.cv.bind("<B1-Motion>", lambda e: self.cv.scan_dragto(e.x, e.y, gain=1))
+        self.cv.bind("<ButtonPress-1>", self._press)
+        self.cv.bind("<B1-Motion>", self._drag)
+        self.cv.bind("<ButtonRelease-1>", self._release)
+        self._start = None
+        self._pick_mode()
         self.cv.bind("<MouseWheel>", lambda e: self.zoom(1.15 if e.delta > 0 else 1 / 1.15))
         self.cv.bind("<Button-4>", lambda e: self.zoom(1.15))
         self.cv.bind("<Button-5>", lambda e: self.zoom(1 / 1.15))
         self.scale = 1.0
         self.after(100, self.fit)
+
+    def _pick_mode(self):
+        self.cv.configure(cursor="crosshair" if self.picking.get() else "")
+
+    def _press(self, e):
+        if self.picking.get():
+            self._start = (self.cv.canvasx(e.x), self.cv.canvasy(e.y))
+        else:
+            self.cv.scan_mark(e.x, e.y)
+
+    def _drag(self, e):
+        if not self.picking.get():
+            self.cv.scan_dragto(e.x, e.y, gain=1)
+        elif self._start:
+            self.cv.delete("pick")
+            self.cv.create_rectangle(*self._start, self.cv.canvasx(e.x), self.cv.canvasy(e.y),
+                                     outline="#1F6FEB", width=2, tags="pick")
+
+    def _release(self, e):
+        if not (self.picking.get() and self._start):
+            return
+        (ax, ay), bx, by = self._start, self.cv.canvasx(e.x), self.cv.canvasy(e.y)
+        self._start = None
+        W, H = self.im.size
+        x0, x1 = sorted((ax / self.scale, bx / self.scale))
+        y0, y1 = sorted((ay / self.scale, by / self.scale))
+        box = (max(0, int(x0)), max(0, int(y0)), min(W, int(x1)), min(H, int(y1)))
+        w, h = box[2] - box[0], box[3] - box[1]
+        if w < 8 or h < 8:
+            self.cv.delete("pick")
+            return
+        if w > 800 or h > 800:
+            self.cv.delete("pick")
+            messagebox.showinfo("辞書に登録", "範囲が広すぎます。1字か1語を囲んでください。", parent=self)
+            return
+        register_glyph(self, self.app.pj.dic, self.im.crop(box), self.source,
+                       lambda: self.app.status.set("画像を辞書に登録しました"))
 
     def set_scale(self, s):
         self.scale = max(0.05, min(s, 6.0))
@@ -178,6 +225,7 @@ class App(tk.Tk):
         if self._working:
             messagebox.showinfo(what, "読み取りなどの処理中です。終わってから操作してください。")
             return False
+        self._flush_address()
         if not (self.pj.dirty and self.pj.has_work):
             return True
         a = messagebox.askyesnocancel(what, "保存していない変更があります。保存しますか?\n\n"
@@ -199,6 +247,7 @@ class App(tk.Tk):
         return self._save_to(f) if f else False
 
     def _save_to(self, f) -> bool:
+        self._flush_address()
         try:
             self.pj.save_file(f)
         except Exception as e:
@@ -236,6 +285,7 @@ class App(tk.Tk):
 
     def _after_replace(self):
         self.cur_parcel = None
+        self._addr_parcel = None                      # 入れ替え前の欄の内容は持ち込まない
         self._show_address()
         self._fill_parcels()
         self._fill_rows()
@@ -278,6 +328,8 @@ class App(tk.Tk):
         sm.add_checkbutton(label="Excelで要確認のセルを色付けする", variable=self._paint, command=self._toggle_paint)
         bar.add_cascade(label="設定", menu=sm)
         m = tk.Menu(bar, tearoff=0)
+        m.add_command(label="登録内容を見る…", command=lambda: DictionaryWindow(self, self.pj.dic))
+        m.add_separator()
         m.add_command(label="辞書を書き出す…", command=self.dict_export)
         m.add_command(label="辞書を取り込む(足し合わせ)…", command=self.dict_import)
         m.add_separator()
@@ -296,25 +348,27 @@ class App(tk.Tk):
         self.settings.save()
 
     def dict_export(self):
-        f = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="辞書.csv",
-                                         filetypes=[("CSV", "*.csv")])
+        f = filedialog.asksaveasfilename(defaultextension=".zip", initialfile="辞書.zip",
+                                         filetypes=[("辞書(.zip)", "*.zip")])
         if f:
-            n = self.pj.dic.export_to(f)
-            messagebox.showinfo("辞書を書き出す", f"{n}件を書き出しました。\n{f}\n\n"
-                                "※ 所有者名などが含まれます。渡す相手を確認してください。")
+            n, g = self.pj.dic.export_to(f)
+            messagebox.showinfo("辞書を書き出す", f"文字 {n}件、画像 {g}件を書き出しました。\n{f}\n\n"
+                                "※ 所有者名や登記簿の切り抜きが含まれます。渡す相手を確認してください。")
 
     def dict_import(self):
-        f = filedialog.askopenfilename(filetypes=[("CSV", "*.csv"), ("すべて", "*.*")])
+        f = filedialog.askopenfilename(filetypes=[("辞書(.zip・以前の.csv)", "*.zip *.csv"), ("すべて", "*.*")])
         if not f:
             return
         if not messagebox.askyesno("辞書を取り込む", "選んだ辞書を、今の辞書に足し合わせます(上書きはしません)。\nよろしいですか?"):
             return
         try:
-            a, mg, sk = self.pj.dic.import_from(f)
+            a, mg, sk, g = self.pj.dic.import_from(f)
         except Exception as e:
+            log_exc()
             messagebox.showerror("辞書を取り込む", f"読み込めませんでした: {e}")
             return
-        messagebox.showinfo("辞書を取り込む", f"新しい項目: {a}件\n回数を合算した項目: {mg}件\n読み飛ばした行: {sk}件")
+        messagebox.showinfo("辞書を取り込む", f"新しい項目: {a}件\n回数を合算した項目: {mg}件\n"
+                            f"新しい画像: {g}件\n読み飛ばした行: {sk}件")
 
     def howto(self):
         if getattr(self, "_howto", None) and self._howto.winfo_exists():
@@ -390,15 +444,15 @@ class App(tk.Tk):
     def _ui(self):
         top = ttk.Frame(self)
         top.pack(fill="x", padx=6, pady=(6, 0))
-        ttk.Button(top, text="使い方", command=self.howto).pack(side="right", padx=(8, 0))
+        RoundButton(top, "使い方", self.howto).pack(side="right", padx=(8, 0))
         acts = ttk.Frame(top)
         acts.pack(side="left")
         idle = lambda: not self._working
         DropButton(acts, "読み取る", [("資料を追加して読み取る…", self.pick_files),
-                                  ("フォルダごと追加して読み取る…", self.pick_dir)], idle).pack(side="left", ipady=2)
+                                  ("フォルダごと追加して読み取る…", self.pick_dir)], idle).pack(side="left")
         DropButton(acts, "AI相談", [("AI相談セットを出力", self.make_sets),
-                                  ("AIの回答を取り込む…", self.import_answer)], idle).pack(side="left", padx=6, ipady=2)
-        ttk.Button(acts, text="転記表Excel出力", command=self.export).pack(side="left", ipady=2)
+                                  ("AIの回答を取り込む…", self.import_answer)], idle).pack(side="left", padx=6)
+        RoundButton(acts, "転記表Excel出力", self.export).pack(side="left")
         self.busy = BusyBar(acts)                      # 読み込み中だけボタンの位置に重ねる
         self.status = tk.StringVar(value="資料(PDF・JPEG等)を選んでください。読み込むたびに追加されます。")
         sl = ttk.Label(top, textvariable=self.status, anchor="w", justify="left")
@@ -409,16 +463,18 @@ class App(tk.Tk):
         pw.pack(fill="both", expand=True, padx=6, pady=6)
         left = ttk.Frame(pw)
         pw.add(left, weight=0)
-        af = ttk.LabelFrame(left, text="所在(B1に入る)")
-        af.pack(fill="x", pady=(0, 6))
-        self.addr = tk.Text(af, height=3, width=14, wrap="char", font="TkTextFont")
-        self.addr.pack(fill="x", padx=3, pady=3)
-        self.addr.bind("<KeyRelease>", lambda e: self._addr_edited())
         pcard = Card(left, [("parcel", "地番")])
         pcard.pack(fill="both", expand=True, padx=(0, 4))
         pbody = pcard.body("parcel")
         ttk.Button(pbody, text="地番を修正…", command=self.rename_parcel_dialog).pack(side="bottom", fill="x", pady=(6, 0))
-        self.plist = tk.Listbox(pbody, exportselection=False, width=14, height=6, borderwidth=0,
+        self.addr = tk.Text(pbody, height=5, width=18, wrap="char", font="TkTextFont", borderwidth=0,
+                            highlightthickness=1, highlightbackground="#C4C8CD")
+        self.addr.pack(side="bottom", fill="x")
+        self.addr.bind("<KeyRelease>", lambda e: self._addr_edited())
+        self.addr.bind("<FocusOut>", lambda e: self._flush_address())
+        self._addr_parcel, self._addr_job, self._addr_shown = None, None, ""
+        ttk.Label(pbody, text="所在(B1)", style="parcel.Card.TLabel").pack(side="bottom", anchor="w", pady=(8, 2))
+        self.plist = tk.Listbox(pbody, exportselection=False, width=18, height=6, borderwidth=0,
                                 highlightthickness=1, highlightbackground="#C4C8CD")
         self.plist.pack(fill="both", expand=True)
         self.plist.bind("<<ListboxSelect>>", lambda e: self._select_parcel())
@@ -476,6 +532,7 @@ class App(tk.Tk):
         bt2.pack(fill="x", pady=6)
         ttk.Button(bt2, text="ここから行を追加", command=self.add_from_spot).pack(side="left")
         ttk.Button(bt2, text="この箇所は不要(一覧から外す)", command=self.drop_spot).pack(side="left", padx=6)
+        ttk.Button(bt2, text="文字を囲んで辞書に登録", command=self.pick_glyph).pack(side="left")
         scols = ("ページ", "元ファイル(頁)", "地番", "理由")
         self.stree = ttk.Treeview(t2, columns=scols, show="headings", height=6)
         for c, w in zip(scols, (72, 300, 120, 460)):
@@ -565,20 +622,45 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- 一覧
     def _addr_edited(self):
-        if getattr(self, "_addr_job", None):
+        if self._addr_job:
             self.after_cancel(self._addr_job)
-        self._addr_job = self.after(600, lambda: self.pj.set_address(self.addr.get("1.0", "end").strip()))
+        self._addr_job = self.after(600, self._flush_address)
+
+    def _flush_address(self):
+        """欄を人が書き換えていたら、表示している地番の所在として記録する。"""
+        if self._addr_job:
+            self.after_cancel(self._addr_job)
+            self._addr_job = None
+        num = self._addr_parcel
+        if not num or num not in self.pj.parcels:
+            return
+        text = self.addr.get("1.0", "end").replace("\n", "").strip()
+        if text == self._addr_shown:                     # 触っていなければ記録しない
+            return
+        typing = str(self.tk.call("focus")) == str(self.addr)
+        if not text and typing:                          # 打ち直しの途中で自動の値に戻さない
+            return
+        self.pj.set_address(num, text)
+        self._addr_shown = text
+        if not text:
+            self._show_address()
 
     def _show_address(self):
-        cur = self.addr.get("1.0", "end").strip()
-        if cur != self.pj.address:
+        """選んでいる地番の所在を欄に出す。地番がなければ入力できない。"""
+        num = self.cur_parcel if self.cur_parcel in self.pj.parcels else None
+        text = self.pj.address_of(num) if num else ""
+        self.addr.configure(state="normal")
+        if num != self._addr_parcel or text != self._addr_shown:
             self.addr.delete("1.0", "end")
-            self.addr.insert("1.0", self.pj.address)
+            self.addr.insert("1.0", text)
+        self._addr_parcel, self._addr_shown = num, text
+        self.addr.configure(state="normal" if num else "disabled")
 
     def rename_parcel_dialog(self):
         if not self.cur_parcel:
             messagebox.showinfo("地番を修正", "左の一覧で、修正する地番を選んでください。")
             return
+        self._flush_address()
         old = self.cur_parcel
         dlg = tk.Toplevel(self)
         dlg.title("地番を修正")
@@ -603,6 +685,7 @@ class App(tk.Tk):
             self.status.set("地番を直して、読み取り結果を作り直しています…")
             self.update_idletasks()
             self.pj.rename_parcel(old, new)
+            self._addr_parcel = None
             self.cur_parcel = new
             self._fill_parcels()
             self._fill_rows()
@@ -611,7 +694,9 @@ class App(tk.Tk):
         ttk.Button(dlg, text="直す", command=go).grid(row=3, column=1, sticky="e", padx=8, pady=8)
 
     def _fill_parcels(self):
-        self._show_address()
+        self._flush_address()
+        if self.cur_parcel not in self.pj.parcels:
+            self.cur_parcel = next(iter(self.pj.parcels), None)
         keep = self.cur_parcel
         self.plist.delete(0, "end")
         for k, pc in self.pj.parcels.items():
@@ -621,11 +706,14 @@ class App(tk.Tk):
         if keep in self._keys:
             self.plist.selection_set(self._keys.index(keep))
             self._fill_rows()
+        self._show_address()
 
     def _select_parcel(self):
         s = self.plist.curselection()
         if s:
+            self._flush_address()
             self.cur_parcel = self._keys[s[0]]
+            self._show_address()
             self._fill_rows()
 
     def _wrap(self, text: str, width_px: int, lines: int = 3) -> str:
@@ -779,6 +867,64 @@ class App(tk.Tk):
                                                 f"{Path(pg.file).name} {pg.index}頁"))
         return lab
 
+    def _candidates(self, parent, pid, box, ents):
+        """切り出し範囲に、辞書の画像と似た部分があれば候補のボタンを出す。押すと、選んでいる欄に入る。"""
+        pg = self._page(pid)
+        glyphs = self.pj.dic.glyph_list()
+        if not pg or not glyphs:
+            return
+        focused = []
+        for e in ents.values():
+            e.bind("<FocusIn>", lambda ev, w=e: focused.__setitem__(slice(None), [w]), add="+")
+        fr = ttk.Frame(parent)
+        fr.pack(anchor="w", pady=(4, 0))
+        msg = ttk.Label(fr, text="辞書の画像を探しています…")
+        msg.pack(side="left")
+
+        def run():
+            if not fr.winfo_exists():
+                return
+            im = Image.open(pg.image).convert("RGB")
+            x0, y0, x1, y1 = box
+            region = im.crop((max(0, int(x0) - 10), max(0, int(y0) - 10),
+                              min(im.size[0], int(x1) + 10), min(im.size[1], int(y1) + 10)))
+            found = find_similar(region, glyphs)
+            if not found:
+                msg.configure(text="辞書に似た画像は見つかりません")
+                return
+            msg.configure(text="似た画像の候補(欄を選んでから押す。必ず原本と見比べる):")
+
+            def insert(text):
+                if focused:
+                    focused[0].insert("insert", text)
+                else:
+                    messagebox.showinfo("候補", "先に、入れたい欄をクリックしてください。", parent=fr.winfo_toplevel())
+            for g in found:
+                t = Image.open(g["path"]).convert("RGB")
+                t.thumbnail((60, 36))
+                ph = ImageTk.PhotoImage(t)
+                b = ttk.Button(fr, image=ph, text=f" {g['right']}", compound="left", takefocus=0,
+                               command=lambda v=g["right"]: insert(v))
+                b.image = ph
+                b.pack(side="left", padx=3)
+        self.after(80, run)
+
+    def pick_glyph(self):
+        """選んでいる箇所(なければ行の出典)の用紙を開き、囲んで登録する。"""
+        sp = self._spot()
+        if sp:
+            pid, box = sp.pid, sp.box
+        else:
+            r = self._row()
+            pid, box = (r.page, r.box) if r and r.page else (None, None)
+        pg = self._page(pid) if pid else None
+        if not pg:
+            messagebox.showinfo("辞書に登録", "登録したい箇所を、一覧から選んでください。")
+            return
+        v = Viewer(self, pg.image, tuple(box) if box else None, f"{Path(pg.file).name} {pg.index}頁", pick=True)
+        if box:
+            v.after(300, v.goto_box)
+
     def edit_row(self):
         r = self._row()
         if not r:
@@ -787,9 +933,11 @@ class App(tk.Tk):
         dlg.title(f"{self.cur_parcel} の行を修正")
         ttk.Label(dlg, text=f"元: {self.pj.src_of(r) or '(なし)'}  ※画像クリックで用紙全体を拡大").grid(
             row=0, column=0, columnspan=2, sticky="w", padx=6, pady=2)
-        th = self._crop_thumb(dlg, r.page, r.box) if r.page else None
+        head = ttk.Frame(dlg)
+        head.grid(row=1, column=0, columnspan=2, padx=6, pady=3)
+        th = self._crop_thumb(head, r.page, r.box) if r.page else None
         if th:
-            th.grid(row=1, column=0, columnspan=2, padx=6, pady=3)
+            th.pack()
         ents = {}
         ttk.Label(dlg, text="順位番号(出力には出ません)").grid(row=2, column=0, sticky="e", padx=4, pady=2)
         eo = ttk.Entry(dlg, width=12)
@@ -801,6 +949,8 @@ class App(tk.Tk):
             e.insert(0, getattr(r, k))
             e.grid(row=i + 3, column=1, padx=4)
             ents[k] = e
+        if r.page and r.box:
+            self._candidates(head, r.page, r.box, ents)
         n = len(COLS) + 3
         if r.flags:
             ttk.Label(dlg, text="要確認の理由: " + "；".join(r.flags), wraplength=520, justify="left",
@@ -855,6 +1005,8 @@ class App(tk.Tk):
             e = ttk.Entry(dlg, width=56)
             e.grid(row=i + 4, column=1, padx=4)
             ents[k] = e
+        if pid and box:
+            self._candidates(thbox, pid, box, ents)
         n = len(COLS) + 4
         ttk.Label(dlg, text="日付は S45.9.11 / S45. / M30 の形。分岐は「1，2，3へ」「1から」。").grid(
             row=n, column=0, columnspan=2)
@@ -906,12 +1058,27 @@ class App(tk.Tk):
         if not self.pj.spots:
             messagebox.showinfo("AI相談セット", "AIに相談する箇所はありません。")
             return
-        out = filedialog.askdirectory(title="セットの保存先", initialdir=self.settings.last_output_dir or None)
+        pages = {p.pid: p for p in self.pj.pages}
+        shown = self.pj.spots                      # 確認中に内容が変わったら、書き出さない
+        win = AiPreview(self, self.pj.plan_ai_sets(), pages, self.settings.prompt_name,
+                        lambda groups, w: self._write_sets(groups, w, shown),
+                        lambda pg, box: Viewer(self, pg.image, tuple(box) if box else None,
+                                               f"{Path(pg.file).name} {pg.index}頁"))
+
+    def _write_sets(self, groups, preview, shown):
+        if self._working or self.pj.spots is not shown:
+            messagebox.showinfo("AI相談セット", "確認している間に内容が変わりました。もう一度「AI相談セットを出力」から開いてください。",
+                                parent=preview)
+            preview.destroy()
+            return
+        out = filedialog.askdirectory(title="セットの保存先", initialdir=self.settings.last_output_dir or None,
+                                      parent=preview)
         if not out:
             return
         self.settings.last_output_dir = out
         self.settings.save()
-        sets = self.pj.make_ai_sets(Path(out))
+        sets = self.pj.make_ai_sets(Path(out), groups)
+        preview.destroy()
         dlg = tk.Toplevel(self)
         dlg.title(f"AI相談セット {len(sets)}個を作りました")
         ttk.Label(dlg, text=self.EXPLAIN_SET, justify="left").pack(padx=10, pady=8, anchor="w")
@@ -1016,6 +1183,7 @@ class App(tk.Tk):
         ttk.Label(f, text="(ダブルクリックでページを拡大表示)").pack(side="left")
 
     def export(self):
+        self._flush_address()
         if self._blocked():
             return
         if not self.pj.parcels:
