@@ -6,6 +6,7 @@ import runpy
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,11 +87,15 @@ def main():
     App = ns["App"]
     from tenkihyo.model import DOC_GENBO, Page, Parcel, Row
     from tenkihyo.project import Project
+    from tenkihyo.dictionary import Dictionary
     from tenkihyo import aiset
 
+    global ns_viewer
+    ns_viewer = ns["Viewer"]
     app = App()
     app.pj = Project(app.settings, work=tmp / "work")
     pj = app.pj
+    pj.dic = Dictionary(tmp / "dict" / "words.csv")     # 利用者の辞書には触らない
     pj.discard_work()
     (pj.work / "pages").mkdir(parents=True, exist_ok=True)
     img = str(pj.work / "pages" / "p0001_sample.png")
@@ -164,9 +169,203 @@ def main():
     ImageGrab.grab(bbox=(dx, dy, dx + dw, dy + dh)).save(OUT / "edit_plain.png")
     print("main", shot.size, "edit", (dw, dh))
     dlg.destroy()
-    pj.close_session() if False else None
+    app.tree.selection_set("5")
+    part_shots(app, img, boxes)
     app.destroy()
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ 部分の撮影(画面の部品の位置から番号を付ける)
+RED = "#C0392B"
+
+
+def walk(w):
+    yield w
+    for c in w.winfo_children():
+        yield from walk(c)
+
+
+def find(root, text):
+    """表示名で部品を探す(丸いボタン、ttk のボタン・チェック)。"""
+    for w in walk(root):
+        if getattr(w, "text", None) == text:
+            return w
+        try:
+            if str(w.cget("text")) == text:
+                return w
+        except Exception:
+            pass
+    raise LookupError(text)
+
+
+def rect(*widgets):
+    return (min(w.winfo_rootx() for w in widgets), min(w.winfo_rooty() for w in widgets),
+            max(w.winfo_rootx() + w.winfo_width() for w in widgets),
+            max(w.winfo_rooty() + w.winfo_height() for w in widgets))
+
+
+def pump(app, sec=0.5):
+    end = time.time() + sec
+    while time.time() < end:
+        app.update()
+        time.sleep(0.02)
+
+
+def grab(app, name, area, marks=()):
+    """area と marks の矩形は画面上の座標。marks: (番号, 矩形, 番号の位置 l r t b tl tr)"""
+    pump(app)
+    x0, y0, x1, y1 = [int(v) for v in area]
+    im = ImageGrab.grab(bbox=(x0, y0, x1, y1)).convert("RGB")
+    d = ImageDraw.Draw(im)
+    W, H = im.size
+    for n, r, pos in marks:
+        a, b = max(1, r[0] - x0 - 3), max(1, r[1] - y0 - 3)
+        c, e = min(W - 2, r[2] - x0 + 3), min(H - 2, r[3] - y0 + 3)
+        d.rounded_rectangle((a, b, c, e), radius=7, outline=RED, width=3)
+        mx, my = (a + c) / 2, (b + e) / 2
+        cx, cy = {"l": (a - 14, my), "r": (c + 14, my), "t": (mx, b - 14), "b": (mx, e + 14),
+                  "tl": (a, b), "tr": (c, b)}[pos]
+        circle(d, (min(max(cx, 15), W - 16), min(max(cy, 15), H - 16)), n, r=14, fill=RED)
+    im.save(OUT / f"{name}.png")
+
+
+def window_area(win):
+    return rect(win)
+
+
+def part_shots(app, img, boxes):
+    """手順の説明に使う部分図。main() の架空データのまま撮る。"""
+    from tkinter import ttk
+    from tenkihyo.dialogs import AiPreview, DictionaryWindow, register_glyph
+    from tenkihyo.widgets import Card, DropButton
+    import tkinter as tk
+
+    def new_toplevels(before, root=app):
+        return [c for c in root.winfo_children() if c not in before and c.winfo_class() == "Toplevel"]
+
+    def top(win, w=None, h=None):
+        if w:
+            win.geometry(f"{w}x{h}+30+30")
+        else:
+            win.geometry("+30+30")
+        win.lift()
+        pump(app, 0.8)
+
+    ax, ay = app.winfo_rootx(), app.winfo_rooty()
+    # 読み取るボタンと選択肢
+    read = find(app, "読み取る ▾")
+    read._watch = lambda: None          # 撮る間は、選択肢を閉じない
+    read.open()
+    pump(app)
+    pop = rect(read.pop)
+    grab(app, "read_menu", (ax, ay, ax + 640, pop[3] + 14), [(1, rect(read), "tl"), (2, pop, "r")])
+    read.close()
+    # AI相談・出力のボタン
+    ai, xl = find(app, "AI相談 ▾"), find(app, "転記表Excel出力")
+    ai._watch = lambda: None
+    ai.open()
+    pump(app)
+    pop = rect(ai.pop)
+    grab(app, "ai_menu", (ax, ay, ax + 640, pop[3] + 14), [(1, rect(ai), "tl"), (2, pop, "r")])
+    ai.close()
+    grab(app, "export_button", (ax, ay, ax + 640, rect(xl)[3] + 14), [(1, rect(xl), "r")])
+    # 地番の一覧と所在
+    size = app.geometry().split("+")[0]
+    app.geometry("1420x500")
+    pump(app, 0.8)
+    cards = [w for w in walk(app) if isinstance(w, Card)]
+    fix = find(app, "地番を修正…")
+    c = rect(cards[0])
+    grab(app, "parcel", c, [(1, rect(app.plist), "r"), (2, rect(app.addr), "tr"), (3, rect(fix), "tr")])
+    app.geometry(size)
+    pump(app, 0.8)
+    # 転記表の行
+    m = rect(cards[1])
+    grab(app, "rows", (m[0], m[1], min(m[2], m[0] + 900), m[3]), [
+        (1, rect(find(app, "修正する(ダブルクリック)")), "tr"), (2, rect(find(app, "行を追加")), "tr"),
+        (3, rect(find(app, "選んだ行を削除(Delete)")), "tr"), (4, rect(find(app, "削除した行を見る/戻す")), "tr")])
+    # 未読領域
+    app._fill_spots()
+    cards[1].select("unread")
+    pump(app)
+    app.stree.selection_set(app.stree.get_children()[0])
+    pump(app)
+    m = rect(cards[1])
+    grab(app, "unread", (m[0], m[1], min(m[2], m[0] + 900), m[3]), [
+        (1, rect(find(app, "ここから行を追加")), "tr"), (2, rect(find(app, "この箇所は不要(一覧から外す)")), "tr"),
+        (3, rect(find(app, "文字を囲んで辞書に登録")), "r")])
+    cards[1].select("rows")
+    # ページ一覧
+    before = set(app.winfo_children())
+    app.pages_dialog()
+    dlg = new_toplevels(before)[-1]
+    [w for w in walk(dlg) if isinstance(w, ttk.Treeview)][0].configure(height=5)
+    top(dlg)
+    grab(app, "pages", window_area(dlg), [(1, rect(find(dlg, "選んだページに反映して再解析")), "t")])
+    dlg.destroy()
+    # AI相談セットの確認画面
+    before = set(app.winfo_children())
+    app.make_sets()
+    pv = [w for w in new_toplevels(before) if isinstance(w, AiPreview)][0]
+    top(pv, 1040, 700)
+    checks = [w for w in walk(pv) if isinstance(w, ttk.Checkbutton)]
+    grab(app, "preview", window_area(pv), [
+        (1, rect(checks[0]), "r"), (2, rect(pv.text), "tr"), (3, rect(pv.ok), "tr")])
+    pv.destroy()
+    # 拡大ビューアで文字を囲む → 登録
+    viewer = ns_viewer(app, img, None, "サンプル証明書.pdf 1頁", pick=True)
+    top(viewer, 900, 600)
+    viewer.set_scale(1.0)
+    viewer.cv.xview_moveto(0.15)
+    viewer.cv.yview_moveto(0.5)
+    pump(app)
+    owner = (718, 776, 905, 808)          # 架空の用紙の「サンプル株式会社」
+
+    def event(x, y):
+        e = tk.Event()
+        e.x = int(x * viewer.scale - viewer.cv.canvasx(0))
+        e.y = int(y * viewer.scale - viewer.cv.canvasy(0))
+        return e
+    viewer._press(event(owner[0], owner[1]))
+    viewer._drag(event(owner[2], owner[3]))
+    pump(app)
+    vx, vy = viewer.cv.winfo_rootx(), viewer.cv.winfo_rooty()
+    sel = (vx + event(owner[0], owner[1]).x, vy + event(owner[0], owner[1]).y,
+           vx + event(owner[2], owner[3]).x, vy + event(owner[2], owner[3]).y)
+    grab(app, "glyph_pick", window_area(viewer), [
+        (1, rect(find(viewer, "文字を囲んで辞書に登録")), "r"), (2, sel, "r")])
+    viewer.destroy()
+    crop = Image.open(img).crop(owner)
+    before = set(app.winfo_children())
+    register_glyph(app, app.pj.dic, crop, "サンプル証明書.pdf 1頁")
+    reg = new_toplevels(before)[-1]
+    top(reg)
+    entry = [w for w in walk(reg) if isinstance(w, ttk.Entry)][0]
+    entry.insert(0, "サンプル株式会社")
+    grab(app, "glyph_register", window_area(reg), [(1, rect(entry), "r"), (2, rect(find(reg, "登録")), "r")])
+    reg.destroy()
+    app.pj.dic.add_glyph(crop, "サンプル株式会社", "サンプル証明書.pdf 1頁")
+    # 修正の画面に出る候補
+    app.tree.selection_set("3")
+    before = set(app.winfo_children())
+    app.edit_row()
+    ed = new_toplevels(before)[-1]
+    top(ed)
+    pump(app, 1.5)
+    cand = [w for w in walk(ed) if isinstance(w, ttk.Button) and str(w.cget("image"))]
+    if not cand:
+        raise SystemExit("似た画像の候補が出ません")
+    grab(app, "glyph_candidate", window_area(ed), [(1, rect(cand[0]), "r")])
+    ed.destroy()
+    # 辞書の一覧
+    app.pj.dic.learn("name", "見木", "見本", "サンプル証明書.pdf 1頁")
+    dw = DictionaryWindow(app, app.pj.dic)
+    top(dw, 900, 460)
+    dw.nb.select(1)
+    pump(app)
+    grab(app, "dictionary", window_area(dw), [
+        (1, rect(find(dw, "選んだ項目を修正…")), "t"), (2, rect(find(dw, "選んだ項目を削除")), "t")])
+    dw.destroy()
 
 
 # ------------------------------------------------------------------ 注釈と図

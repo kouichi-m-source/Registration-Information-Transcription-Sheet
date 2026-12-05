@@ -385,8 +385,16 @@ class App(tk.Tk):
             lb.insert("end", name)
         right = ttk.Frame(pw)
         pw.add(right, weight=1)
+        nav = ttk.Frame(right)                       # 下の「前へ」「次へ」
+        nav.pack(side="bottom", fill="x", pady=(6, 0))
         t = scrolledtext.ScrolledText(right, wrap="word", font=("", 13), padx=10, pady=8, spacing1=2)
         t.pack(fill="both", expand=True)
+
+        def go(i):
+            lb.selection_clear(0, "end")
+            lb.selection_set(i)
+            lb.see(i)
+            show()
 
         imgs = []
 
@@ -400,6 +408,7 @@ class App(tk.Tk):
             t.insert("1.0", TOPICS[i][0] + "\n\n")
             t.tag_add("h", "1.0", "1.end")
             t.tag_configure("h", font=("", 16, "bold"), foreground="#1F3A5F")
+            t.tag_configure("sub", font=("", 14, "bold"), foreground="#1F3A5F", spacing1=14, spacing3=4)
             width = max(500, min(960, t.winfo_width() - 50))
             for part in _re.split(r"\{\{img:([^}]+)\}\}", TOPICS[i][1]):
                 if part.endswith(".png") and _re.fullmatch(r"[\w\-]+\.png", part):
@@ -414,8 +423,15 @@ class App(tk.Tk):
                     except Exception:
                         t.insert("end", "(図を表示できませんでした)\n")
                 else:
-                    t.insert("end", part.strip("\n") + "\n" if part.strip() else "")
+                    for line in (part.strip("\n").split("\n") if part.strip() else []):
+                        t.insert("end", line + "\n", "sub" if line.startswith("■") else ())
             t.configure(state="disabled")
+            for w in nav.winfo_children():
+                w.destroy()
+            if i > 0:
+                RoundButton(nav, f"◀ 前へ: {TOPICS[i - 1][0]}", lambda: go(i - 1)).pack(side="left")
+            if i < len(TOPICS) - 1:
+                RoundButton(nav, f"次へ: {TOPICS[i + 1][0]} ▶", lambda: go(i + 1)).pack(side="right")
         lb.bind("<<ListboxSelect>>", show)
         lb.selection_set(0)
         show()
