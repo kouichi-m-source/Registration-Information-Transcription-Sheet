@@ -22,6 +22,7 @@ from .ocr import KOTEN, LITE, Engine, EngineMissing, detect_rotations
 from .parse_current import parse_certificate
 from .parse_old import doubt_spots, parse_old_pages
 from .textutil import find_parcels
+from .wareki import kan2int
 
 BUNDLE = "bundle.json"
 BUNDLE_APP = "chiban-bundle"
@@ -48,8 +49,7 @@ class Project:
         self.notes: List[str] = []
         self.deleted: List[dict] = []          # 削除した行 [{"parcel":, "row":Row}]
         self.dic = Dictionary()
-        self.address: str = ""                 # 所在(転記表B1に、地番の前に付く)
-        self.address_manual = False            # 人が入力・修正したか(Trueなら自動入力で上書きしない)
+        self.addresses: Dict[str, str] = {}    # 人が入力・修正した所在 {地番: 所在}。自動で読んだ値より優先
         self.dirty = False                     # 最後にファイルへ保存してから変更があるか
         self.file: Optional[Path] = None       # いま開いている保存ファイル
         self._extra: dict = {}                 # 開いたファイルのうち、このアプリが書かない部分(変遷図アプリの hensen など)
@@ -62,7 +62,7 @@ class Project:
              "parcels": {k: asdict(v) for k, v in self.parcels.items()},
              "spots": [asdict(s) for s in self.spots], "notes": self.notes,
              "deleted": [{"parcel": d["parcel"], "row": asdict(d["row"])} for d in self.deleted],
-             "address": self.address, "address_manual": self.address_manual}
+             "addresses": self.addresses}
         (self.work / "project.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
     def load(self) -> bool:
@@ -85,8 +85,9 @@ class Project:
             self.parcels[k] = Parcel(**v)
         self.spots = [aiset.Spot(**s) for s in d["spots"]]
         self.notes = d.get("notes", [])
-        self.address = d.get("address", "")
-        self.address_manual = bool(d.get("address_manual", False))
+        self.addresses = dict(d.get("addresses") or {})
+        if "addresses" not in d and d.get("address"):      # 以前の形式(全地番で1つ)は、各地番に引き継ぐ
+            self.addresses = {k: d["address"] for k in self.parcels}
         n = 0
         for pc in self.parcels.values():
             for r in pc.rows:
@@ -130,7 +131,7 @@ class Project:
     def discard_work(self):
         """編集中のデータを捨てて空にする(辞書には触れない)。"""
         self.pages, self.parcels, self.spots, self.notes, self.deleted = [], {}, [], [], []
-        self.address, self.address_manual = "", False
+        self.addresses = {}
         for sub in ("pages", "cache"):
             shutil.rmtree(self.work / sub, ignore_errors=True)
         try:
@@ -263,7 +264,7 @@ class Project:
     def clear(self):
         """読み込み済みのデータをすべて消す(新規にやり直す)。"""
         self.pages, self.parcels, self.spots, self.notes, self.deleted = [], {}, [], [], []
-        self.address, self.address_manual = "", False
+        self.addresses = {}
         shutil.rmtree(self.work / "pages", ignore_errors=True)
         shutil.rmtree(self.work / "cache", ignore_errors=True)
         self.save()
@@ -377,33 +378,63 @@ class Project:
         t = re.sub(r"\d+番\d*$", "", t)
         return t if re.search(r"[都道府県].*[市区町村郡]|[市区町村郡]", t) else ""
 
-    def auto_address(self):
-        """読み取れた所在を入れる(人が入力・修正したあとは触らない)。"""
-        if self.address_manual:
-            return
-        cand: List[str] = []
-        for p in self.pages:
-            if p.doc_type != DOC_GENBO or p.excluded:
-                continue
-            for l in p.lines:
-                if l.y0 < 300 and re.search(r"[都道府県]", l.text) and re.search(r"[市区町村郡]", l.text):
-                    a = self._address_from_text(l.text)
-                    if a:
-                        cand.append(a)
-                    break
-        if not cand:
-            cand = [pc.address for pc in self.parcels.values() if pc.address]
-        if cand:
-            self.address = max(set(cand), key=cand.count)
+    @staticmethod
+    def _address_key(a: str) -> str:
+        """同じ所在かを比べるための形(空白を除き、「一丁目」と「1丁目」は同じ)。"""
+        a = re.sub(r"\s+", "", unicodedata.normalize("NFKC", a or ""))
+        return re.sub(r"[一二三四五六七八九十]+(?=丁目)", lambda m: str(kan2int(m.group(0))), a)
 
-    def set_address(self, text: str):
+    @classmethod
+    def join_addresses(cls, cand: List[str]) -> str:
+        """読んだ順に重複を除いて「/」で繋ぐ。県名の有無だけが違うものは、長い方にまとめる。"""
+        out: List[List[str]] = []                      # [比べる形, 表示する文字]
+        for a in cand:
+            a = (a or "").strip()
+            k = cls._address_key(a)
+            if not k:
+                continue
+            for o in out:
+                if o[0].endswith(k):
+                    break
+                if k.endswith(o[0]):
+                    o[0], o[1] = k, a
+                    break
+            else:
+                out.append([k, a])
+        return "/".join(o[1] for o in out)
+
+    def auto_address(self):
+        """地番ごとに、その地番の資料(現行登記簿の見出しと表題部)から読んだ所在を入れる。"""
+        for num, pc in self.parcels.items():
+            cand: List[str] = []
+            for p in self.pages:
+                if p.doc_type != DOC_GENBO or p.excluded or (p.parcel or UNKNOWN) != num:
+                    continue
+                for l in p.lines:
+                    if l.y0 < 300 and re.search(r"[都道府県]", l.text) and re.search(r"[市区町村郡]", l.text):
+                        a = self._address_from_text(l.text)
+                        if a:
+                            cand.append(a)
+                        break
+            if pc.address:                              # 表題部の所在欄
+                cand.append(pc.address)
+            pc.address = self.join_addresses(cand)
+
+    def address_of(self, parcel: str) -> str:
+        if parcel in self.addresses:
+            return self.addresses[parcel]
+        pc = self.parcels.get(parcel)
+        return pc.address if pc else ""
+
+    def set_address(self, parcel: str, text: str):
+        """人が直した所在を、その地番だけに記録する。空にすると自動で読んだ値に戻る。"""
         text = (text or "").strip()
-        if text == self.address and self.address_manual:
+        if parcel not in self.parcels or text == self.address_of(parcel):
             return
-        self.address = text
-        self.address_manual = bool(text)
-        if not text:
-            self.auto_address()
+        if text:
+            self.addresses[parcel] = text
+        else:
+            self.addresses.pop(parcel, None)
         self.save()
 
     def rename_parcel(self, old: str, new: str):
@@ -418,6 +449,9 @@ class Project:
         for d in self.deleted:
             if d["parcel"] == old:
                 d["parcel"] = new_key
+        moved = self.addresses.pop(old, "")
+        if moved:                                       # 手で入れた所在も一緒に移す
+            self.addresses[new_key] = self.join_addresses([self.addresses.get(new_key, ""), moved])
         self.analyze(rename={old: new_key})
 
     def set_page(self, pid: str, parcel: str = None, doc_type: str = None, excluded: bool = None):
@@ -516,9 +550,9 @@ class Project:
                       if not (sp.pid == pid and (tuple(int(v) for v in sp.box) if sp.box else None) == key)]
 
     # ------------------------------------------------ AI相談セット
-    def make_ai_sets(self, out_root: Path = None) -> List[dict]:
-        """箇所を、1セット=画像1枚(高さの上限あり)と件数の上限に収まるように分けて書き出す。"""
-        out_root = Path(out_root) if out_root else DATA_DIR / "aiset"
+    def plan_ai_sets(self) -> List[List[aiset.Spot]]:
+        """箇所を、1セット=画像1枚(高さの上限あり)と件数の上限に収まるように分ける。番号はセットごとに1から。"""
+        import copy
         pg = {p.pid: p for p in self.pages}
         groups: List[List[aiset.Spot]] = []
         cur, h = [], 0
@@ -527,13 +561,24 @@ class Project:
             if cur and (len(cur) >= max(1, self.settings.batch_size) or h + th > aiset.SHEET_MAX_H):
                 groups.append(cur)
                 cur, h = [], 0
-            cur.append(sp)
+            cur.append(copy.copy(sp))
             h += th
         if cur:
             groups.append(cur)
+        for batch in groups:
+            for j, sp in enumerate(batch, 1):
+                sp.sid = j
+        return groups
+
+    def make_ai_sets(self, out_root: Path = None, groups: List[List[aiset.Spot]] = None) -> List[dict]:
+        """セットを書き出す。groups は確認画面で選んだ後の組(指定がなければ全部)。"""
+        out_root = Path(out_root) if out_root else DATA_DIR / "aiset"
+        pg = {p.pid: p for p in self.pages}
+        if groups is None:
+            groups = self.plan_ai_sets()
         sets = []
-        for gi, batch in enumerate(groups, 1):
-            for j, sp in enumerate(batch, 1):      # 画像の番号は、セットごとに 1 から振る
+        for gi, batch in enumerate([g for g in groups if g], 1):
+            for j, sp in enumerate(batch, 1):
                 sp.sid = j
             d = out_root / f"セット{gi:02d}"
             if d.exists():
@@ -620,7 +665,5 @@ class Project:
         for pc in self.parcels.values():
             for r in pc.rows:
                 r.meta["srcfile"] = self.src_of(r)
-        import copy
-        st = copy.copy(self.settings)
-        st.address_prefix = self.address
-        return export(self.parcels, out_path, st, base_xlsx, self.notes)
+        return export(self.parcels, out_path, self.settings, base_xlsx, self.notes,
+                      {num: self.address_of(num) for num in self.parcels})

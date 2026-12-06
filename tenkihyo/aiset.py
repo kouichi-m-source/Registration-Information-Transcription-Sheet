@@ -146,6 +146,11 @@ def load_prompt(name: str = "標準") -> str:
     return DEFAULT_PROMPT
 
 
+def build_prompt(spots: List[Spot], prompt_name: str = "標準") -> str:
+    hints = [f"【{s.sid}】{s.hint}" for s in spots if s.hint]
+    return load_prompt(prompt_name).replace("{hint}", ("参考情報:\n" + "\n".join(hints)) if hints else "")
+
+
 def make_set(spots: List[Spot], pages: Dict[str, Page], set_dir: Path, prompt_name: str = "標準") -> dict:
     """1セット(複数の箇所)を作る。set_dir に 画像・prompt.txt・answer.txt・set.json を書く。"""
     set_dir = Path(set_dir)
@@ -157,8 +162,7 @@ def make_set(spots: List[Spot], pages: Dict[str, Page], set_dir: Path, prompt_na
         p = set_dir / (f"images_{i}.png" if len(sheets) > 1 else "images.png")
         sh.save(p)
         imgs.append(str(p))
-    hints = [f"【{s.sid}】{s.hint}" for s in spots if s.hint]
-    prompt = load_prompt(prompt_name).replace("{hint}", ("参考情報:\n" + "\n".join(hints)) if hints else "")
+    prompt = build_prompt(spots, prompt_name)
     (set_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
     (set_dir / "answer.txt").write_text("\n\n".join(f"【{s.sid}】\n種別:\n日付:\n内容:\n自信:\n備考:" for s in spots),
                                        encoding="utf-8")
