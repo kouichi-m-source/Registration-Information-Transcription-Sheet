@@ -22,7 +22,7 @@ from tenkihyo.dictionary import find_similar
 from tenkihyo.helptext import TOPICS
 from tenkihyo.model import COLS, COL_KEYS, DOC_TYPES
 from tenkihyo.project import Project
-from tenkihyo.widgets import BusyBar, Card, DropButton, RoundButton
+from tenkihyo.widgets import BusyBar, Card, DropButton, RoundButton, RoundToggle
 
 ensure_dirs()
 LOG = DATA_DIR / "logs" / "error.log"
@@ -66,8 +66,7 @@ class Viewer(tk.Toplevel):
                      ("該当箇所へ", self.goto_box)):
             ttk.Button(bar, text=t, command=f).pack(side="left", padx=2, pady=3)
         self.picking = tk.BooleanVar(self, pick)
-        ttk.Checkbutton(bar, text="文字を囲んで辞書に登録", variable=self.picking, style="Toolbutton",
-                        command=self._pick_mode).pack(side="left", padx=10)
+        RoundToggle(bar, "文字を囲んで辞書に登録", self.picking, self._pick_mode).pack(side="left", padx=10, pady=3)
         self.lab = ttk.Label(bar, text="")
         self.lab.pack(side="left", padx=10)
         fr = ttk.Frame(self)
@@ -508,7 +507,7 @@ class App(tk.Tk):
         cols = ["確度", "順位番号"] + COLS + ["元ファイル(頁)", "要確認の理由"]
         st = ttk.Style()
         lh = tkfont.nametofont("TkDefaultFont").metrics("linespace")
-        st.configure("Tall.Treeview", rowheight=lh * 3 + 6)
+        st.configure("Tall.Treeview", rowheight=int(lh * 2.2) + 6)
         bt = ttk.Frame(t1, style="rows.Card.TFrame")
         bt.pack(side="top", fill="x", pady=(0, 6))
         ttk.Button(bt, text="修正する(ダブルクリック)", command=self.edit_row).pack(side="left")
@@ -972,7 +971,7 @@ class App(tk.Tk):
             ttk.Label(dlg, text="要確認の理由: " + "；".join(r.flags), wraplength=520, justify="left",
                       foreground="#7A3E00").grid(row=n, column=0, columnspan=2, sticky="w", padx=6, pady=2)
             n += 1
-        ttk.Label(dlg, text="確度を選んで「保存」します(選ばなければ今のまま)。直した読みは、確度に関係なく\n"
+        ttk.Label(dlg, text="確度を選んで「保存」します(選ばなければ今のまま)。直した読みは、確度を「高」にして保存したときだけ、\n"
                             "元ファイル・頁つきで辞書に覚えられます。分筆欄は「1，2，3へ」「1から」の形で入力します。",
                   justify="left").grid(row=n, column=0, columnspan=2, padx=6, pady=4, sticky="w")
         bf = ttk.Frame(dlg)
