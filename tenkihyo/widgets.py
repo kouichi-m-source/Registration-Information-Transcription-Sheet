@@ -139,7 +139,8 @@ class Card(tk.Canvas):
 class RoundButton(tk.Canvas):
     """角の丸いボタン(白地・細い枠)。クリック、Space、Enter で実行する。"""
     S = 3
-    FACE = {"normal": ("#FFFFFF", "#B9C0CB"), "hover": ("#EEF3FB", "#8FA6C8"), "press": ("#DCE6F6", "#7C95BB")}
+    FACE = {"normal": ("#FFFFFF", "#B9C0CB"), "hover": ("#EEF3FB", "#8FA6C8"), "press": ("#DCE6F6", "#7C95BB"),
+            "on": ("#CFE0F7", "#3D6BB3")}
 
     def __init__(self, master, text, command=None, height=None):
         bg = ttk.Style().lookup("TFrame", "background") or master.winfo_toplevel().cget("bg")
@@ -150,7 +151,7 @@ class RoundButton(tk.Canvas):
                          cursor="hand2", takefocus=1)
         self._bg = tuple(v // 256 for v in self.winfo_rgb(bg))
         self.text, self.command = text, command
-        self._state, self._focus, self._imgs = "normal", False, {}
+        self._state, self._focus, self._imgs, self._on = "normal", False, {}, False
         self.bind("<Configure>", lambda e: self._draw())
         self.bind("<Enter>", lambda e: self._set("hover"), add="+")
         self.bind("<Leave>", lambda e: self._set("normal"), add="+")
@@ -183,10 +184,11 @@ class RoundButton(tk.Canvas):
     def _draw(self):
         W = self.winfo_width() if self.winfo_width() > 1 else int(self["width"])
         H = self.winfo_height() if self.winfo_height() > 1 else int(self["height"])
-        key = (W, H, self._state, self._focus)
+        st = "on" if self._on and self._state == "normal" else self._state
+        key = (W, H, st, self._focus)
         if key not in self._imgs:
             S = self.S
-            face, line = [_rgb(c) for c in self.FACE[self._state]]
+            face, line = [_rgb(c) for c in self.FACE[st]]
             if self._focus:
                 line = _rgb("#3D6BB3")
             im = Image.new("RGB", (W * S, H * S), self._bg)
@@ -196,6 +198,23 @@ class RoundButton(tk.Canvas):
         self.delete("all")
         self.create_image(0, 0, anchor="nw", image=self._imgs[key])
         self.create_text(W // 2, H // 2, text=self.text, font="TkDefaultFont", fill="#1C2430")
+
+
+class RoundToggle(RoundButton):
+    """入り・切りのある丸いボタン。入っている間は色を濃くする。variable は tk.BooleanVar。"""
+
+    def __init__(self, master, text, variable, command=None):
+        super().__init__(master, text, self._flip)
+        self.variable, self.after_change = variable, command
+        self._on = bool(variable.get())
+        self._draw()
+
+    def _flip(self):
+        self.variable.set(not self.variable.get())
+        self._on = bool(self.variable.get())
+        self._draw()
+        if self.after_change:
+            self.after_change()
 
 
 class DropButton(RoundButton):

@@ -10,7 +10,8 @@ from . import aiset
 from .wareki import OLD_NUMERALS
 from .widgets import RoundButton
 
-KIND_LABEL = {"name": "名前", "chimoku": "地目", "term": "用語"}
+KIND_LABEL = {"name": "名前", "chimoku": "地目", "term": "用語", "date": "変更年月日", "merge": "合筆",
+              "split": "分筆", "kanchi": "換地処分"}
 
 
 def _fit_window(win, w, h):

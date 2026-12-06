@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional
 from . import aiset
 from .classify import assign_parcels, classify_page
 from .config import DATA_DIR, Settings, ensure_dirs
-from .consistency import finalize
+from .consistency import finalize, split_meta
 from .dictionary import Dictionary
 from .export_xlsx import export
 from .ingest import file_tag, ingest, rotate_page
@@ -597,28 +597,23 @@ class Project:
     # ------------------------------------------------ 人による確認
     @staticmethod
     def _split_meta(r: Row, text: str, parcel: str):
-        text = (text or "").strip()
-        ps = [p for p, _ in find_parcels(text)]
-        r.meta.pop("split_targets", None)
-        r.meta.pop("split_from", None)
-        if text.endswith("から") and ps:
-            r.meta["split_from"] = ps[0]
-        elif ps:
-            r.meta["split_targets"] = [p for p in ps if p != parcel]
+        split_meta(r, text, parcel)
 
     def edit(self, parcel: str, rid: int, conf: Optional[str] = None, order: Optional[str] = None, **vals):
-        """人が値を直した。直した読みは辞書に覚えさせる(元ファイル・頁も記録)。
+        """人が値を直した。確度「高」で保存したときだけ、直した読みを辞書に覚えさせる(元ファイル・頁も記録)。
         確度は conf で指定した値になる(指定がなければ今のまま)。順位番号(内部用・出力には出ない)も直せる。"""
         for r in self.parcels[parcel].rows:
             if r.rid != rid:
                 continue
             src = self.src_of(r)
+            learn = []                         # 辞書に覚えるのは、確度を「高」にして保存したときだけ
             for k, v in vals.items():
                 old = getattr(r, k)
                 if old != v:
-                    kind = {"owner": "name", "hyoji": "name", "chimoku": "chimoku"}.get(k)
+                    kind = {"owner": "name", "hyoji": "name", "chimoku": "chimoku", "date": "date",
+                            "merge": "merge", "split": "split", "kanchi": "kanchi"}.get(k)
                     if kind:
-                        self.dic.learn(kind, old, v, src)
+                        learn.append((kind, old, v))
                     setattr(r, k, v)
             if order is not None:
                 r.meta["order"] = order.strip()
@@ -627,6 +622,9 @@ class Project:
             if conf in ("低", "中", "高"):
                 r.conf = conf
             r.approved = (r.conf == "高")
+            if r.approved:
+                for kind, old, v in learn:
+                    self.dic.learn(kind, old, v, src)
             r.meta["keep"] = True
             if "split" in vals:
                 self._split_meta(r, vals["split"], parcel)

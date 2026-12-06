@@ -69,15 +69,33 @@ def _flag(r: Row, m: str):
         r.flags.append(m)
 
 
+def split_meta(r: Row, text: str, parcel: str):
+    """分筆欄の文字から、分筆先・分筆元の記録(meta)を作り直す。"""
+    text = (text or "").strip()
+    ps = [p for p, _ in find_parcels(text)]
+    r.meta.pop("split_targets", None)
+    r.meta.pop("split_from", None)
+    if text.endswith("から") and ps:
+        r.meta["split_from"] = ps[0]
+    elif ps:
+        r.meta["split_targets"] = [p for p in ps if p != parcel]
+
+
+DICT_FIELDS = (("owner", "name"), ("hyoji", "name"), ("chimoku", "chimoku"),
+               ("date", "date"), ("merge", "merge"), ("split", "split"), ("kanchi", "kanchi"))
+
+
 def apply_dictionary(parcel: Parcel, d: Dictionary):
     for r in parcel.rows:
-        for attr, kind in (("owner", "name"), ("hyoji", "name"), ("chimoku", "chimoku")):
+        for attr, kind in DICT_FIELDS:
             v = getattr(r, attr)
             if not v or r.approved:
                 continue
             nv, st = d.fix(kind, v)
             if st == "exact":
                 setattr(r, attr, nv)
+                if attr == "split":
+                    split_meta(r, nv, parcel.number)
                 _flag(r, f"辞書で修正: {v}→{nv}")
             elif st == "suggest" and nv != v:
                 _flag(r, f"辞書に近い語: {nv}(読み: {v})")

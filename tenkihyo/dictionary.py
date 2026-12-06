@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""辞書。使うほど増える: 人が直した読み(誤→正)、既存の転記表から取り込んだ名前・地目・用語。
-data/dict/words.csv: kind,wrong,right,count,source   kind = name / chimoku / term
-wrong が空の行は「正しい語の一覧」(あいまい照合の候補)。
+"""辞書。人が直した読み(誤→正)、既存の転記表から取り込んだ名前・地目・用語。
+覚えるのは、確度を「高」にして保存したときだけ(project.edit)。
+data/dict/words.csv: kind,wrong,right,count,source
+  kind = name(所有者・表示) / chimoku(地目) / term / date(変更年月日) / merge(合筆) / split(分筆) / kanchi(換地処分)
+wrong が空の行は「正しい語の一覧」(あいまい照合の候補)。date・merge・split・kanchi は誤→正の組だけ覚える。
 
 画像→文字: data/dict/glyphs.csv(image,right,source)と data/dict/images/*.png。
 OCRが文字にできなかった箇所を切り抜いて登録し、似た部分があれば候補として出す(自動では置き換えない)。"""
@@ -27,6 +29,8 @@ IMG_NAME = re.compile(r"[0-9a-f]{16}\.png")
 MAX_ENTRY = 2 * 1024 * 1024          # 取り込むzip内の画像1枚の上限
 MAX_TABLE = 20 * 1024 * 1024         # 同じく一覧(CSV)の上限
 MAX_FILES = 5000
+PAIR_ONLY = ("date", "merge", "split", "kanchi")      # 「正しい語の一覧」は作らず、誤→正の組だけ覚える種類
+KINDS = ("name", "chimoku", "term") + PAIR_ONLY
 MAX_SIDE = 800                       # 登録する切り抜きの辺の上限(px)
 
 
@@ -257,7 +261,7 @@ class Dictionary:
             except Exception:
                 skipped += 1
                 continue
-            if key[0] not in ("name", "chimoku", "term") or not key[2]:
+            if key[0] not in KINDS or not key[2]:
                 skipped += 1
                 continue
             if key in self.rows:
@@ -284,6 +288,8 @@ class Dictionary:
             self.rows[key] = self.rows.get(key, 0) + 1
             if source:
                 self.src[key] = source
+        if kind in PAIR_ONLY:
+            return
         key = (kind, "", right)
         self.rows[key] = self.rows.get(key, 0) + (1 if not wrong or wrong == right else 0)
         if source and key not in self.src:
